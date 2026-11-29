@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-11-29 01:21:32 +0800"
+updated: "2026-11-29 11:31:01 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -41,7 +41,7 @@ updated: "2026-11-29 01:21:32 +0800"
 相较于 FP32，FP16/BF16 训练的优势有三点：
 
 1. **内存占用减半**：单数据 4 bytes 降为 2 bytes；
-2. **硬件计算效率高**：TBD
+2. **硬件 FLOPS 高**：FP16/BF16 支持走 tensor core，FP32 未截断为 TF32 前仅支持 cuda core (出于成本考虑)，二者在 A100 上的 FLOPS 分别为 19.5 TFLOPS (走 TF32 为 156 TFLOPS, 8x) 和 312 TFLOPS (16x，由 SM 内 core 配比和数据位宽决定)。 
 
 
 
