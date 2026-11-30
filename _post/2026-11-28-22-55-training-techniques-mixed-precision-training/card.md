@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-11-30 16:13:25 +0800"
+updated: "2026-11-30 16:30:01 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -58,7 +58,7 @@ updated: "2026-11-30 16:13:25 +0800"
 
 ### 2.3.1. FP32 主权重备份 (Weight Backup)
 
-**核心思路**：模型前反向中的输入 ()、权重、激活、梯度 (cast 回 FP32 再更新优化器状态) 用 FP16/BF16 表示，
+**核心思路**：(1) 模型前反向中的状态用 FP16/BF16 表示，包括输入 (`Float16Module.forward()`里 cast 到 FP16/BF16)、权重、激活、梯度；(2) 优化器维护一份 FP32 的主权重 (main weights) 以及 FP32 的状态 (例如 Adam 优化器每个 weight 对应一阶矩/二阶矩两个状态)，由梯度隐式 cast 回 FP32 `param.main_grad.add_(grad.data)`再进行更新。
 
 # References
 
