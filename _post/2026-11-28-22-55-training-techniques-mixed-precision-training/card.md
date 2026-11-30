@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-11-30 16:37:51 +0800"
+updated: "2026-11-30 19:38:02 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -47,18 +47,35 @@ updated: "2026-11-30 16:37:51 +0800"
 
 直接用 FP16/BF16 表示所有训练状态有如下问题：
 
-1. **FP16 数值溢出**：FP16 的有效表示范围为 $\pm65504$，较 FP32 的 $\pm 3.4 \times 10^{38}$ 缩小了约 30 个数量级；带来如下风险：
+1. **数值溢出** (**仅 FP16**)：FP16 的有效表示范围为 $\pm65504$，较 FP32 的 $\pm 3.4 \times 10^{38}$ 缩小了约 30 个数量级；带来如下风险：
    - 梯度下溢 (主要风险)：梯度通常比权重低 1~3 个数量级 ($10^{-6} \sim 10^{-8}$)，大量数据下溢为 0，对应参数无法正常更新。解决方法是 loss scaling，将梯度整体缩放至 FP16 的有效表示范围，缺点是动态 scaling 引入超参、有额外开销、对 loss 收敛产生额外风险；
 
    - 激活上溢：部分算子的激活值可能超过 65504，产生 inf。例如 attention 在 $QK^T$ 点积处可能出现 outlier 值相乘。
 
-2. **表示精度不足**：FP16/BF16 的尾数分别只有 11/8 位，相对舍入误差 (unit roundoff，即四舍五入到最近可表示浮点数的误差除以原数大小) 达到 $0.049\%$ / $0.39\%$ (FP32 仅 $6\times10^{-8}$)。这会导致权重和优化器状态 (e.g., Adam 的一阶矩 m/二阶矩 v ) 更新的累积误差。
+2. **表示精度不足**：FP16/BF16 的尾数分别只有 11/8 位，相对舍入误差 (unit roundoff，即四舍五入到最近可表示浮点数的误差除以原数大小) 达到 $0.049\%$ / $0.39\%$ (FP32 仅 $6\times10^{-8}$)。这会导致权重和优化器状态 (e.g., Adam 的一阶矩 m/二阶矩 v) 更新的累积误差。
 
 ## 2.3. 混合精度训练的设计
 
 ### 2.3.1. FP32 主权重备份 (Weight Backup)
 
 **核心思路**：(1) **模型前反向中的状态用 FP16/BF16 表示**，包括输入 (`Float16Module.forward()`里 cast 到 FP16/BF16)、权重、激活、梯度；(2) **优化器状态用 FP32 表示**：维护一份 FP32 的主权重 (main weights) 以及 FP32 的状态 (例如 Adam 优化器每个 weight 对应一阶矩/二阶矩两个状态)，由梯度隐式 cast 先回 FP32`param.main_grad.add_(grad.data)`再进行更新，更新后的 main weights 再 cast 到 FP16/BF16 weights 进行下一轮的前反向计算。
+
+### 2.3.2. Loss Scaling (仅 FP16)
+
+**核心思路**：为了解决 FP16 的梯度下溢问题，TBD
+
+### 2.3.3. 精度累加 (Precision Accumulation)
+
+
+## 2.4. 混合精度训练的实现
+
+### 2.4.1. 大规模训练框架
+
+Megatron/FSDP/DeepSpeed/TransformerEngine
+
+### 2.4.2. Torch-Native 小规模训练
+
+PyTorch AMP
 
 # References
 
