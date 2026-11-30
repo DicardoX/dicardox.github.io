@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-11-30 11:52:27 +0800"
+updated: "2026-11-30 16:13:25 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -56,6 +56,9 @@ updated: "2026-11-30 11:52:27 +0800"
 
 ## 2.3. 混合精度训练的设计
 
+### 2.3.1. FP32 主权重备份 (Weight Backup)
+
+**核心思路**：模型前反向中的输入 ()、权重、激活、梯度 (cast 回 FP32 再更新优化器状态) 用 FP16/BF16 表示，
 
 # References
 
