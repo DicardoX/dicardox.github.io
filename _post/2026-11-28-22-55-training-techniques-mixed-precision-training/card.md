@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-01 12:51:50 +0800"
+updated: "2026-12-01 15:31:03 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -70,18 +70,98 @@ updated: "2026-12-01 12:51:50 +0800"
 
 ### 2.3.3. 精度累加 (Precision Accumulation)
 
+**核心思路**：矩阵乘中，**用 FP16/BF16 的输入 + 权重喂进乘法器** (符号位 XOR；指数位相加；有效尾数位宽乘 2)，中间结果 (还未落格式) 给到 **FP32 累加器** (指数重新编码，即 bias 变为 127；尾数高位落位，低位补 0)，累加后 cast 回 FP16/BF16 并写回。该设计在 tensor core 中被广泛使用。
 
+### 2.3.4. FP32 算子白名单
+
+混合精度训练中，会为部分算子保留 FP32 计算，例如 **softmax** ($\exp(x)$ 易导致激活上溢，$\sum\exp(x)$ 为累加操作)、**layernorm** (累加求均值/方差，除法 + 开方)、**cross-entropy** ($\log(p)$ 在 $p$ 小时上溢)、**MoE router** (softmax + topk 决策)、**梯度 allreduce** (对象为 main weights 梯度)、rotary embedding (cos/sin 预计算表)、学习率 schedule、梯度裁剪的范数计算等。
 
 
 ## 2.4. 混合精度训练的实现
 
-### 2.4.1. 大规模训练框架
+大规模训练框架的混合精度训练均采用 "FP32 主权重备份" 的方案，但实现略有不同。
 
-Megatron/FSDP/DeepSpeed/TransformerEngine
+### 2.4.1. Megatron/DeepSpeed
 
-### 2.4.2. Torch-Native 小规模训练
+在 optimizer 内创建三类 param_groups：`self.float16_groups` (常驻 FP16 权重)、`self.fp32_from_float16_groups` (主权重)、`self.fp32_from_fp32_groups` (其他 FP32 算子的参数)。在`Float16OptimizerWithFloat16Params.__init__()`中：
 
-PyTorch AMP
+```python
+# megatron/core/optimizer/optimizer.py
+
+for param_group in self.optimizer.param_groups:
+    float16_params_this_group = []
+    fp32_params_this_group = []
+    fp32_from_float16_params_this_group = []
+    
+    for i, param in enumerate(param_group['params']):
+        # 如果 param.requires_grad == False 则跳过
+        if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
+            # 如果为 fp16/bf16
+            float16_params_this_group.append(param)
+            main_param = param.detach().clone().float()   # 构造 FP32 主权重
+            param_group['params'][i] = main_param         # 替换 optimizer params 为 主权重
+            param.main_param = main_param                 # 在 param 上存一个 handle
+            fp32_from_float16_params_this_group.append(main_param)
+            if param in self.optimizer.state:
+                # 重新设置 state dict key
+                self.optimizer.state[main_param] = self.optimizer.state.pop(param)
+
+        elif param.type() == 'torch.cuda.FloatTensor':
+            # 如果为 fp32
+            fp32_params_this_group.append(param)
+            param_group['params'][i] = param
+
+     self.float16_groups.append(float16_params_this_group)
+     self.fp32_from_float16_groups.append(fp32_from_float16_params_this_group)
+     self.fp32_from_fp32_groups.append(fp32_params_this_group)
+```
+
+进行 optimizer step 时：
+
+```python
+# megatron/core/optimizer/optimizer.py
+
+def step(self):  # 伪代码
+    self._unscale_main_grads_and_check_for_nan()         # unscale + Inf/NaN 检查
+    if self.found_inf:
+        return                                           # 有梯度溢出，跳过 step
+    self._copy_model_grads_to_main_grads()               # 梯度挂到 FP32 master 上
+    clip_grad_norm_(...)                                 # FP32 梯度裁剪
+    self.optimizer.step()                                # 调用 PyTorch optimizer step 实现
+    self._copy_main_params_to_model_params()             # 写回 FP16/BF16 权重
+```
+
+一些 cast 操作直接封装在对应的模块内，以 softmax 为例：
+
+```python
+# megatron/core/fusions/fused_softmax.py/class FusedScaleMaskSoftmax(...)
+
+def forward_torch_softmax(self, input, mask, softmax_offset=None):
+    # 入口 cast：FP16/BF16 → FP32（在 scale 和 mask 之前）    
+    if self.input_in_float16 and self.softmax_in_fp32:
+        input = input.float()    
+    ...
+    if self.scale is not None:
+        input = input * self.scale          # FP32 中做 scale
+    probs = softmax_fn(mask_output)         # FP32 softmax
+    
+    # 出口 cast：FP32 → FP16/BF16
+    if self.input_in_float16 and self.softmax_in_fp32:
+        if self.input_in_fp16:
+            probs = probs.half()
+        else:
+            probs = probs.bfloat16()
+    return probs
+```
+
+
+### 2.4.2. PyTorch FSDP
+
+`MixedPrecision`手动配置`param_dtype` (unshard 后 cast 到这个`dtype`进行前反向)、`reduce_dtype` (梯度 reduce-scatter/all-reduce 的`dtype`)、`buffer_dtype` (register_buffer 类非参数状态，例如 BatchNorm 的 running_mean / running_var)，FSDP unit unshard 时进行 cast，
+
+### 2.4.3. TransformerEngine
+
+
 
 # References
 
