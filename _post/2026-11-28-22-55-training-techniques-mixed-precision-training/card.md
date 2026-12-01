@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-01 21:02:35 +0800"
+updated: "2026-12-01 23:10:35 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -206,8 +206,73 @@ class TensorMeta(NamedTuple):
 
 在 allgather 准备阶段，FSDP 分配`param_dtype`类型的 buffer，**再将原数据类型 (e.g., FP32) 的参数分片 copy 进去 (隐式 cast 为`param_dtype`)，再走`param_dtype`类型的 allgather**；输出即`param_dtype`类型的 unsharded 参数，去 padding (由 ranks 均分引入) 后用作前反向计算。前向后，若 `reshard_after_forward=True` (默认为`True`)，则会释放这份`param_dtype`类型的 unsharded 参数 (反向 pre-backward 时重新 allgather 一次)：
 
-```python
+ 1. 准备 allgather inputs：
 
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
+@torch.no_grad()
+def _get_param_all_gather_inputs(
+    fsdp_params: list[FSDPParam],
+) -> list[list[torch.Tensor]]:
+    # Intentionally try to run a fast-path that bypasses abstractions for the
+    # common FSDP case of bf16/fp32 mixed precision in order to use foreach
+    # copy for lower CPU overhead and more efficient copying in eager
+    def use_foreach_copy(fsdp_param: FSDPParam) -> bool:
+        return (
+            fsdp_param.param_dtype is not None                    # 混合精度开启
+            and not fsdp_param.offload_to_cpu                     # 非 CPU offload
+            and not hasattr(fsdp_param._sharded_local_tensor, "fsdp_pre_all_gather")
+            and not fsdp_param.needs_nonzero_dim_padding          # 无非零维 padding  
+        )
+
+    param_all_gather_inputs: list[list[torch.Tensor]] = [[] for _ in fsdp_params]
+    foreach_copy_indices: list[int] = []
+    foreach_copy_inputs: list[torch.Tensor] = []
+    foreach_copy_input_numels: list[int] = []
+
+    # 1st pass: for foreach-copy parameters, get inputs and metadata for the
+    # foreach copy, and for the others, actually get their all-gather inputs
+    for i, fsdp_param in enumerate(fsdp_params):
+        if use_foreach_copy(fsdp_param):
+            foreach_copy_indices.append(i)
+            # 按参数当前状态选源分片：(1) SHARDED (常规)：_sharded_param_data，即 FP32 分片
+            # 的 1-D flat 视图 (含 padding)；(2) SHARDED_POST_FORWARD (前向后已按更小 mesh 
+            # reshard，通过设置 reshard_after_forward 为整数 M 实现，每个 rank 改为持有 
+            # 1 / M 份参数)：取 post-forward 分片。
+            all_gather_input = (
+                fsdp_param._sharded_param_data
+                if fsdp_param.sharded_state == ShardedState.SHARDED
+                else cast(torch.Tensor, fsdp_param._sharded_post_forward_param_data)
+            )
+            foreach_copy_inputs.append(all_gather_input)
+            foreach_copy_input_numels.append(all_gather_input.numel())
+        else:
+            # 直接调 FSDPParam.all_gather_inputs property 触发扩展变换 (tensor subclass 
+            # (如量化参数) 自带 pre-all-gather 变换)、CPU offload H2D 拷贝、非零维 sharding 
+            # 的 padding (顺带 cast 到 param_dtype)、逐参数显式 cast (每个参数一个 kernel)。
+            param_all_gather_inputs[i] = fsdp_param.all_gather_inputs
+
+    # 2nd pass: use foreach copy to compute the remaining all-gather inputs
+    if foreach_copy_inputs:
+        # 从第一个 fast-path param 分片获取 dtype 和 device，分配一个 param_dtype 
+        # 的一维大 buffer，大小等于所有 fast-path param 分片元素数之和。
+        fsdp_param_0 = fsdp_params[foreach_copy_indices[0]]
+        param_dtype, device = fsdp_param_0.param_dtype, fsdp_param_0.device
+        flat_foreach_copy_input = torch.empty(
+            (sum(foreach_copy_input_numels),), device=device, dtype=param_dtype
+        )
+        # 把大 buffer 按各 param 分片的元素数切分 (视图操作，无实际拷贝)
+        splits = torch.split(flat_foreach_copy_input, foreach_copy_input_numels)
+        # 调用 torch foreach copy 进行 FP32 分片 --> param_dtype buffer 的批量拷贝。
+        # _foreach_copy_ 沿用 copy_ 的语义 (拷贝 + 隐式 dtype 转换)，但所有参数合并成 
+        # 一次 multi-tensor-apply kernel。
+        torch._foreach_copy_(splits, foreach_copy_inputs)
+        # 更新各 fast-path param 的 allgather inputs
+        for i, split in zip(foreach_copy_indices, splits):
+            param_all_gather_inputs[i] = [split]
+
+    return param_all_gather_inputs
 ```
 
 
