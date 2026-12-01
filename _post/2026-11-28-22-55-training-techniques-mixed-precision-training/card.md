@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-01 11:00:11 +0800"
+updated: "2026-12-01 12:28:44 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -62,7 +62,7 @@ updated: "2026-12-01 11:00:11 +0800"
 
 ### 2.3.2. Loss Scaling (仅 FP16)
 
-**核心思路**：为了解决 FP16 的梯度下溢问题，将前向产生的 FP32 loss $L$ 乘一个缩放因子 $s$ 进行 scale up，在损失函数 (e.g., cross-entropy) 反向时将 logits 梯度 cast 回 FP16，再反向传播作用于每一层梯度 ($\tilde{\mathbf{g}} = \nabla(s \cdot L) = s \cdot \nabla L = s \cdot \mathbf{g}$)。反向后，Megatron 通过 hook `_grad_hook(param)` 将权重的 FP16 梯度累加到 main weights 的 FP32 梯度 `param.main_grad.add_(param.grad.data)`，再进行 FP32 梯度的 unscale `param.main_grad.mul_(1.0 / self.loss_scale)`。 
+**核心思路**：为了解决 FP16 的梯度下溢问题，将前向产生的 FP32 loss $L$ 乘一个缩放因子 $s$ 进行 scale up，在损失函数 (e.g., cross-entropy) 反向时将 logits 梯度 cast 回 FP16，再通过反向传播作用于每一层梯度 ($\tilde{\mathbf{g}} = \nabla(s \cdot L) = s \cdot \nabla L = s \cdot \mathbf{g}$)。反向后，Megatron 通过 hook `_grad_hook(param)` 将权重的 FP16 梯度累加到 main weights 的 FP32 梯度 `param.main_grad.add_(param.grad.data)`，再进行 FP32 梯度的 unscale `param.main_grad.mul_(1.0 / self.loss_scale)`。 
 
 ### 2.3.3. 精度累加 (Precision Accumulation)
 
