@@ -128,39 +128,6 @@
   {% assign stat_days = site.time | date: "%s" | minus: min_u | divided_by: 86400 | plus: 1 %}
 {% endif %}
 
-{% comment %} Heatmap: post count per day {% endcomment %}
-{% assign heat_days = "" | split: "" %}
-{% assign heat_counts = "" | split: "" %}
-{% for m in site.post %}
-  {% assign u = m.updated | default: m.date %}
-  {% if u %}
-    {% assign day = u | date: "%Y-%m-%d" %}
-    {% assign idx = -1 %}
-    {% for d in heat_days %}
-      {% if d == day %}{% assign idx = forloop.index0 %}{% endif %}
-    {% endfor %}
-    {% if idx == -1 %}
-      {% assign heat_days = heat_days | push: day %}
-      {% assign heat_counts = heat_counts | push: 1 %}
-    {% else %}
-      {% assign new_counts = "" | split: "" %}
-      {% for c in heat_counts %}
-        {% if forloop.index0 == idx %}
-          {% assign c1 = c | plus: 1 %}
-          {% assign new_counts = new_counts | push: c1 %}
-        {% else %}
-          {% assign new_counts = new_counts | push: c %}
-        {% endif %}
-      {% endfor %}
-      {% assign heat_counts = new_counts %}
-    {% endif %}
-  {% endif %}
-{% endfor %}
-
-{% assign now_s = site.time | date: "%s" %}
-{% assign m1 = now_s | minus: 2592000 | date: "%b" %}
-{% assign m2 = now_s | minus: 5184000 | date: "%b" %}
-
 <link rel="stylesheet" href="/assets/js/katex/katex.min.css?v={{ site.time | date: "%s" }}">
 
 <div class="post-view tex2jax_ignore" id="post-cards">
@@ -184,31 +151,8 @@
           <div class="post-stat__label">Days</div>
         </div>
       </div>
-      <div class="post-heatmap" aria-hidden="true">
-{% for i in (0..83) %}
-  {% assign back = 83 | minus: i %}
-  {% assign back_s = back | times: 86400 %}
-  {% assign day_s = now_s | minus: back_s %}
-  {% assign day = day_s | date: "%Y-%m-%d" %}
-  {% assign c = 0 %}
-  {% for d in heat_days %}
-    {% if d == day %}{% assign c = heat_counts[forloop.index0] %}{% endif %}
-  {% endfor %}
-  {% if c >= 4 %}
-    {% assign lvl = 4 %}
-  {% elsif c == 3 %}
-    {% assign lvl = 3 %}
-  {% elsif c == 2 %}
-    {% assign lvl = 2 %}
-  {% elsif c == 1 %}
-    {% assign lvl = 1 %}
-  {% else %}
-    {% assign lvl = 0 %}
-  {% endif %}
-        <span class="post-heatmap__cell post-heatmap__cell--l{{ lvl }}" title="{{ day }} · {{ c }} cards"></span>
-{% endfor %}
-      </div>
-      <div class="post-heatmap__months"><span>{{ m2 }}</span><span>{{ m1 }}</span><span>{{ now_s | date: "%b" }}</span></div>
+      <div class="post-heatmap" id="post-heatmap" aria-hidden="true"></div>
+      <div class="post-heatmap__months" id="post-heatmap-months"></div>
       <nav class="post-nav">
         <button type="button" class="post-nav__item is-active" id="post-filter-all" data-tag="">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>

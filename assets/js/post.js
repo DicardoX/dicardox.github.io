@@ -265,6 +265,95 @@
     });
   }
 
+  /* ---------- Commit heatmap: darker cell = more commits that day ----------
+     Commits are fetched live from the GitHub API (public repo data works
+     without a token) and cached briefly to stay within rate limits */
+  var heatmapEl = document.getElementById('post-heatmap');
+  var heatMonthsEl = document.getElementById('post-heatmap-months');
+  var HEAT_DAYS = 84;
+  var COMMIT_CACHE_KEY = 'post-cards-commits';
+  var COMMIT_CACHE_TTL = 10 * 60 * 1000;
+  var commitCounts = {};
+
+  function fmtDay(d) {
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function renderHeatMonths() {
+    if (!heatMonthsEl) { return; }
+    var now = new Date();
+    var html = '';
+    for (var back = 2; back >= 0; back--) {
+      var d = new Date(now.getFullYear(), now.getMonth() - back, 1);
+      html += '<span>' + d.toLocaleString('en-US', { month: 'short' }) + '</span>';
+    }
+    heatMonthsEl.innerHTML = html;
+  }
+
+  function renderHeatmap(counts) {
+    if (!heatmapEl) { return; }
+    commitCounts = counts || {};
+    heatmapEl.innerHTML = '';
+    var today = new Date();
+    var day = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    for (var i = HEAT_DAYS - 1; i >= 0; i--) {
+      var d = new Date(day);
+      d.setDate(d.getDate() - i);
+      var key = fmtDay(d);
+      var c = commitCounts[key] || 0;
+      var cell = document.createElement('span');
+      cell.className = 'post-heatmap__cell post-heatmap__cell--l' + (c >= 4 ? 4 : c);
+      cell.title = key + ' · ' + c + (c === 1 ? ' commit' : ' commits');
+      heatmapEl.appendChild(cell);
+    }
+  }
+
+  function fetchCommitCounts() {
+    if (!repo) { return Promise.resolve({}); }
+    var counts = {};
+    function fetchPage(page) {
+      return ghApi('GET', '/repos/' + repo + '/commits?per_page=100&page=' + page, getToken())
+        .then(function (res) {
+          if (!res.ok) { return []; }
+          return res.json();
+        })
+        .then(function (commits) {
+          commits.forEach(function (c) {
+            var d = new Date(c.commit.committer.date);
+            var key = fmtDay(d);
+            counts[key] = (counts[key] || 0) + 1;
+          });
+          if (commits.length === 100 && page < 3) { return fetchPage(page + 1); }
+        });
+    }
+    return fetchPage(1).then(function () {
+      try {
+        localStorage.setItem(COMMIT_CACHE_KEY, JSON.stringify({ ts: Date.now(), counts: counts }));
+      } catch (e) { /* ignore */ }
+      return counts;
+    });
+  }
+
+  function loadHeatmap() {
+    renderHeatMonths();
+    var cached = null;
+    try { cached = JSON.parse(localStorage.getItem(COMMIT_CACHE_KEY) || 'null'); } catch (e) { /* ignore */ }
+    if (cached && cached.counts && (Date.now() - cached.ts) < COMMIT_CACHE_TTL) {
+      renderHeatmap(cached.counts);
+      return;
+    }
+    fetchCommitCounts()
+      .then(renderHeatmap)
+      .catch(function () { renderHeatmap({}); });
+  }
+
+  // Card/figure operations create commits; refresh so the heatmap stays live
+  function refreshHeatmap() {
+    fetchCommitCounts()
+      .then(renderHeatmap)
+      .catch(function () { /* keep the previous grid */ });
+  }
+
   /* ---------- Admin login (GitHub token) + add/delete via GitHub API ---------- */
 
   // The token is entered once via Admin Login, verified against the GitHub
@@ -301,13 +390,14 @@
   });
 
   function ghApi(method, url, token, bodyObj) {
+    var headers = {
+      'Accept': 'application/vnd.github+json',
+      'Content-Type': 'application/json'
+    };
+    if (token) { headers['Authorization'] = 'Bearer ' + token; }
     return fetch('https://api.github.com' + url, {
       method: method,
-      headers: {
-        'Authorization': 'Bearer ' + token,
-        'Accept': 'application/vnd.github+json',
-        'Content-Type': 'application/json'
-      },
+      headers: headers,
       body: bodyObj ? JSON.stringify(bodyObj) : undefined
     });
   }
@@ -741,6 +831,7 @@
           addFigureRow(rel, path);
           insertAtCursor(bodyInput, '![' + stem.replace(/[\[\]]/g, '') + '](' + rel + ')');
           if (previewOpen) { renderPreview(); }
+          refreshHeatmap();
         })
         .catch(function (e) {
           window.alert(e.message || 'Upload failed — please retry.');
@@ -785,6 +876,7 @@
         tempFigures = tempFigures.filter(function (f) { return ('figures/' + f.name) !== rel; });
         if (row.parentNode) { row.parentNode.removeChild(row); }
         if (previewOpen) { renderPreview(); }
+        refreshHeatmap();
       })
       .catch(function (e) {
         window.alert(e.message || 'Network error — please retry.');
@@ -1304,6 +1396,7 @@
         })
         .then(function () {
           closeEditor();
+          refreshHeatmap();
           if (editing) {
             updateCard(editing.card, { title: title, tags: fmTags, body: body, timeText: timeText, dir: dir, path: cardPath });
             editing = null;
@@ -1388,6 +1481,7 @@
       })
       .then(function () {
         removeCard(card);
+        refreshHeatmap();
       })
       .catch(function (e) {
         window.alert(e.message || 'Network error — please retry.');
@@ -1395,4 +1489,6 @@
         delBtn.textContent = 'Delete';
       });
   }
+
+  loadHeatmap();
 })();

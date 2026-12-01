@@ -383,6 +383,13 @@ $post-text: #1f2328;
     color: inherit;
   }
 
+  /* Inline-code styling must not leak into fenced code blocks: an inline
+     code element paints its background per line box */
+  pre code {
+    padding: 0;
+    background: none;
+  }
+
   /* Theme's syntax CSS renders code at ~11px; size it close to the body
      text instead (wrapper gets the size, children inherit to avoid
      compounding ems) */
