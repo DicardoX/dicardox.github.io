@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-01 16:43:19 +0800"
+updated: "2026-12-01 17:01:52 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -171,7 +171,7 @@ class MixedPrecisionPolicy:
     cast_forward_inputs: bool = True
 ```
 
-**FSDP 直接维护模型定义时指定数据类型 (e.g., FP32) 的参数分片**，不直接采用 “FP16 常驻权重 + FP32 主权重” 的 weight backup 方案。每个参数被包装成`DTensor` (`Shard(0)` placement 按 dim 0 均分)，`_local_tensor`就是本 rank 的 1/N 分片 (不能整除时末尾 zero padding)。
+**FSDP 直接维护模型定义时指定数据类型 (e.g., FP32) 的参数分片**，不直接采用 “FP16 常驻权重 + FP32 主权重” 的 weight backup 方案。每个参数被包装成`DTensor` (`Shard(0)` placement 按 dim 0 均分)，`_local_tensor`就是本 rank 的 1/N 分片 (不能整除时末尾 zero padding)：
 
 ```python
 class DTensor(torch.Tensor):
@@ -193,7 +193,11 @@ class TensorMeta(NamedTuple):
     dtype: torch.dtype
 ```
 
-在 allgather 准备阶段，TBD
+在 allgather 准备阶段，FSDP 分配`param_dtype`类型的 buffer，**再将原数据类型 (e.g., FP32) 的参数分片 copy 进去 (隐式 cast 为`param_dtype`)，再走`param_dtype`类型的 allgather**；输出即`param_dtype`类型的 unsharded 参数，去 padding (由 ranks 均分引入) 后用作前反向计算。前向后，若 `reshard_after_forward=True` (默认为`True`)，则会释放这份`param_dtype`类型的 unsharded 参数 (反向 pre-backward 时重新 allgather 一次)：
+
+```python
+
+```
 
 
 
