@@ -106,7 +106,29 @@
   });
 
   // Render LaTeX math in the statically built card bodies
+  fixMathTables(cardsEl);
   typesetMath(cardsEl);
+
+  // kramdown parses any block-opening line containing a pipe as a table, so a
+  // paragraph whose math uses |x| (absolute value) arrives as a headerless
+  // <table> with the text between pipes split into cells. Reassemble such
+  // tables into paragraphs before KaTeX runs. (Real tables always have a
+  // <thead>, so they are left alone.)
+  function fixMathTables(container) {
+    if (!container) { return; }
+    Array.prototype.forEach.call(container.querySelectorAll('table'), function (tbl) {
+      if (tbl.querySelector('thead')) { return; }
+      if (tbl.textContent.indexOf('$') === -1) { return; }
+      var rows = Array.prototype.map.call(tbl.querySelectorAll('tr'), function (tr) {
+        return Array.prototype.map.call(tr.children, function (td) {
+          return td.innerHTML;
+        }).join('|');
+      });
+      var p = document.createElement('p');
+      p.innerHTML = rows.join('\n');
+      tbl.parentNode.replaceChild(p, tbl);
+    });
+  }
 
   function toggleCard(card, header) {
     var collapsed = card.classList.toggle('is-collapsed');
