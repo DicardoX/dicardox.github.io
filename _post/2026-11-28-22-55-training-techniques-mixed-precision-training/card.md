@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-01 15:31:03 +0800"
+updated: "2026-12-01 16:43:19 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -157,7 +157,45 @@ def forward_torch_softmax(self, input, mask, softmax_offset=None):
 
 ### 2.4.2. PyTorch FSDP
 
-`MixedPrecision`手动配置`param_dtype` (unshard 后 cast 到这个`dtype`进行前反向)、`reduce_dtype` (梯度 reduce-scatter/all-reduce 的`dtype`)、`buffer_dtype` (register_buffer 类非参数状态，例如 BatchNorm 的 running_mean / running_var)，FSDP unit unshard 时进行 cast，
+与 Megatron 不同，维护一个`MixedPrecisionPolicy`类 (FSDP2) 来手动配置数据类型：
+
+```python
+class MixedPrecisionPolicy:
+    # unsharded 参数的数据类型，用于前反向计算和参数 allgather
+    param_dtype: torch.dtype | None = None
+    # 梯度 reduce-scatter/all-reduce 的数据类型
+    reduce_dtype: torch.dtype | None = None
+    # 前向输出 cast 成的 dtype，可用于不同 modules mixed precision policies 不同时
+    output_dtype: torch.dtype | None = None
+    # 是否需要把 forward inputs cast 成 param_dtype
+    cast_forward_inputs: bool = True
+```
+
+**FSDP 直接维护模型定义时指定数据类型 (e.g., FP32) 的参数分片**，不直接采用 “FP16 常驻权重 + FP32 主权重” 的 weight backup 方案。每个参数被包装成`DTensor` (`Shard(0)` placement 按 dim 0 均分)，`_local_tensor`就是本 rank 的 1/N 分片 (不能整除时末尾 zero padding)。
+
+```python
+class DTensor(torch.Tensor):
+    """DTensor (Distributed Tensor) is a subclass of torch.Tensor that provides
+    single-device like abstraction to program with multi-device torch.Tensor."""
+    _local_tensor: torch.Tensor      # 本 rank 实际持有的数据
+    _spec: DTensorSpec               # 分布布局的完整描述
+
+@dataclass
+class DTensorSpec:
+    mesh: DeviceMesh                      # 设备网格（哪些 rank、几维）
+    placements: tuple[Placement, ...]     # 每个 mesh 维度上的放置方式
+    tensor_meta: TensorMeta | None = None # 全局张量元信息
+    shard_order: ShardOrder = None        # 一个 tensor 维被多个 mesh 维切时的次序
+
+class TensorMeta(NamedTuple):
+    shape: torch.Size
+    stride: tuple[int, ...]
+    dtype: torch.dtype
+```
+
+在 allgather 准备阶段，TBD
+
+
 
 ### 2.4.3. TransformerEngine
 
