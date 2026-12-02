@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-02 16:47:04 +0800"
+updated: "2026-12-02 22:54:14 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -374,12 +374,55 @@ def foreach_all_gather(
 
 ```
 
- 3. **allgather 输出去掉 padding 获得 unsharded 参数**：
+ 3. **allgather copy-out + 去 padding 获得 unsharded 参数**：
 
 ```python
-
+@torch.no_grad()
+def foreach_all_gather_copy_out(
+    all_gather_result: AllGatherResult,
+    fsdp_params: list[FSDPParam],
+    group: dist.ProcessGroup,
+    *,
+    all_gather_output_fn: Callable = _default_all_gather_output_fn,
+) -> None:
+    # 等待 allgather 通信完成
+    _wait_all_gather(all_gather_result)
+    all_gather_output = all_gather_result.all_gather_output
+    device, world_size = all_gather_output.device, group.size()
+    outputs: list[torch.Tensor] = []
+    outer_sizes: list[int] = []
+    # 逐参数准备输出 buffer
+    for fsdp_param, numels, dtypes in zip(
+        fsdp_params,
+        all_gather_result.param_all_gather_input_numels,
+        all_gather_result.param_all_gather_input_dtypes,
+    ):
+        fsdp_param.init_all_gather_outputs(numels, dtypes, world_size, device)
+        fsdp_param.alloc_all_gather_outputs()
+        outputs.extend(fsdp_param.all_gather_outputs)
+        for layout in fsdp_param.all_gather_output_layouts:
+            outer_sizes.append(layout.outer_size)
+    if all_gather_output.numel() == 0:
+        return  # nothing was gathered
+    non_inference_outputs = tuple([t for t in outputs if not t.is_inference()])
+    # Views share their base's version counter
+    with torch.autograd._unsafe_preserve_version_counter(non_inference_outputs):
+        # See Note [All-gather output fn]
+        # 在这里进行去 padding，copy-out 在把 rank-major 数据写回各参数 buffer 时一并 
+        # 完成 padding 去除：(1) Shard(0)：padding 落在尾部（末几个 rank 的块里），
+        # 去 padding 等价于取前缀视图。举例来说，A(5,3) 按 4 卡切 Shard(0)：5 行分成
+        # 2/2/1/0，每卡补齐到 2 行，gather 出来是 24 个元素而非 15 个。那这里前缀视图
+        # 就是 output[:15].view(5,3)。这个过程是零拷贝的；(2) Shard(i>0)：padding 
+        # 嵌在每行块序列内部，如 C(2,5) 的 2/2/1/0 列分片，去 padding 等价于 
+        # drops_padding 路径，即逐行只拷有效元素。
+        all_gather_output_fn(
+            all_gather_output,
+            outputs,
+            split_sizes=all_gather_result.all_gather_input_split_sizes,
+            outer_sizes=outer_sizes,
+            world_size=world_size,
+        )
 ```
-
 
 ### 2.4.3. TransformerEngine
 
