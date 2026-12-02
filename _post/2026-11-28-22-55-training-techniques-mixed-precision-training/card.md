@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-02 16:40:10 +0800"
+updated: "2026-12-02 16:47:04 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -202,6 +202,26 @@ class TensorMeta(NamedTuple):
     shape: torch.Size
     stride: tuple[int, ...]
     dtype: torch.dtype
+
+# torch/distributed/fsdp/_fully_shard/_fsdp_param.py (padding 来源)
+
+class FSDPParam:
+    @torch.no_grad()
+    def _init_sharded_param(
+        self,
+        param: nn.Parameter,
+        device: torch.device,
+        shard_placement_fn: Callable[[nn.Parameter], ShardPlacementFnResult] | None,
+        mesh_info: DataParallelMeshInfo,
+    ):
+        ...
+        # Pre-pad the sharded parameter to avoid padding before all-gather. For
+        # Shard(i), i > 0, padding would sit between the rows of the dims before
+        # i, so keep the shard itself and pad it in all_gather_inputs if uneven.
+        padded_sharded_param = param_data.new_zeros(
+            padded_sharded_size if shard_dim == 0 else self.sharded_size
+        )
+        ...
 ```
 
 在 allgather 准备阶段，FSDP 分配`param_dtype`类型的 buffer，**再将原数据类型 (e.g., FP32) 的参数分片 copy 进去 (隐式 cast 为`param_dtype`)，再走`param_dtype`类型的 allgather**；输出即`param_dtype`类型的 unsharded 参数，去 padding (由 ranks 均分引入) 后用作前反向计算。前向后，若 `reshard_after_forward=True` (默认为`True`)，则会释放这份`param_dtype`类型的 unsharded 参数 (反向 pre-backward 时重新 allgather 一次)：
@@ -354,7 +374,11 @@ def foreach_all_gather(
 
 ```
 
- 3. 去 padding 获得 unsharded 参数：
+ 3. **allgather 输出去掉 padding 获得 unsharded 参数**：
+
+```python
+
+```
 
 
 ### 2.4.3. TransformerEngine
