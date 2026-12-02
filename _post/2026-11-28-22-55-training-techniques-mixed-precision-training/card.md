@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-02 22:54:14 +0800"
+updated: "2026-12-02 23:35:10 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -426,6 +426,27 @@ def foreach_all_gather_copy_out(
 
 ### 2.4.3. TransformerEngine
 
+用作 Megatron 的 FP8 路径，和 Megatron 的相同点包括：
+
+ - **共享相同的 workflow**：高精度 master weights → 低精度 GEMM (FP8 前向激活、权重用 E4M3；反向 grad_output/wgrad/dgrad 用 E5M2) → 高精度累加梯度 → 高精度优化器更新；
+ - **数值敏感算子保持高精度**：Megatron 是 softmax cast 到 FP32；TE 里 LayerNorm/softmax 等非 GEMM 算子同样在 bf16/fp16 下运行，只有 GEMM 的三个操作数（input、weight、grad_output）被量化到 FP8；
+
+**不同点主要是 TransformerEngine 的 per-tensor scaling 机制**：BF16 的动态范围（8 位指数，≈FP32）不需要 scale；fp16 用单一全局 loss scale 即可。而 FP8 E4M3 最大可表示值只有 448、FP8 E5M2 为 57344，一个全局 scale 无法同时覆盖所有 tensor 的动态范围。因此 TE 维护一个默认的 recipe `DelayedScaling`：
+
+```python
+# transformer_engine/common/recipe/__init__.py
+class DelayedScaling(Recipe):
+    margin: int = 0
+    fp8_format: Format = Format.HYBRID      # 前向 E4M3，反向 E5M2，前后不对称
+    amax_history_len: int = 1024            # amax 历史窗口
+    amax_compute_algo = "max"               # 窗口内取 max
+    reduce_amax: bool = True                # 跨 amax_reduction_group 同步 amax
+```
+
+ - 默认 scale 更新公式：`new_scaling_factor = (FP8_MAX / amax) / 2^margin`
+ - **Per-tensor**：**每个 GEMM 的输入、权重、grad_output 各自维护独立的 scale 和 amax_history buffer**，而非全局一份；
+ - **Delayed**：**用上一迭代的 amax 决定本迭代的 scale** (避免量化前先做全量 max reduce 的串行开销)，代价是引入**跨迭代状态** (scale/amax_history 必须进 checkpoint)；
+ - **运行时开销**：每次量化要跑 amax kernel 统计 max|x|，reduce_amax=True 时还需跨 DP 组 all-reduce amax 以保证各 rank scale 一致。
 
 
 # References
