@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-02 23:35:10 +0800"
+updated: "2026-12-02 23:40:46 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -446,7 +446,7 @@ class DelayedScaling(Recipe):
  - 默认 scale 更新公式：`new_scaling_factor = (FP8_MAX / amax) / 2^margin`
  - **Per-tensor**：**每个 GEMM 的输入、权重、grad_output 各自维护独立的 scale 和 amax_history buffer**，而非全局一份；
  - **Delayed**：**用上一迭代的 amax 决定本迭代的 scale** (避免量化前先做全量 max reduce 的串行开销)，代价是引入**跨迭代状态** (scale/amax_history 必须进 checkpoint)；
- - **运行时开销**：每次量化要跑 amax kernel 统计 max|x|，reduce_amax=True 时还需跨 DP 组 all-reduce amax 以保证各 rank scale 一致。
+ - **运行时开销**：每次量化要跑 amax kernel 统计 $\max \lvert x \rvert$，reduce_amax=True 时还需跨 DP 组 all-reduce amax 以保证各 rank scale 一致。
 
 
 # References
