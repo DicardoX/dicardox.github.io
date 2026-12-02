@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp"]
-updated: "2026-12-02 10:33:23 +0800"
+updated: "2026-12-02 16:40:10 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -275,8 +275,86 @@ def _get_param_all_gather_inputs(
     return param_all_gather_inputs
 ```
 
- 2. **allgather 获取 unsharded 参数** (`FSDPParamGroup`内所有参数分片，经`_foreach_copy_`拼进一个 flat buffer，只发一次 `all_gather_single`)： TBD
+ 2. **param allgather** (`FSDPParamGroup`内所有参数分片，经`_foreach_copy_`拼进一个 flat buffer，只发一次 `all_gather_comm`)：
 
+```python
+@torch.no_grad()
+def foreach_all_gather(
+    fsdp_params: list[FSDPParam],
+    group: dist.ProcessGroup,
+    async_op: bool,
+    all_gather_copy_in_stream: torch.Stream,
+    all_gather_stream: torch.Stream,
+    device: torch.device,
+    all_gather_comm: AllGather,
+) -> AllGatherResult | None:
+    ...
+    with device_handle.stream(all_gather_copy_in_stream):
+        # 进入 copy-in stream，获取该 rank 上 param allgather 的 inputs
+        param_all_gather_inputs = _get_param_all_gather_inputs(fsdp_params)
+        (
+            param_all_gather_input_dtypes,
+            param_all_gather_input_numels,
+            dtype,
+        ) = _get_all_gather_input_metadatas(param_all_gather_inputs)
+        # 把"每参数一个列表"拍平成单一列表
+        if dtype == torch.uint8:
+            all_gather_inputs = [
+                t.view(torch.uint8) for ts in param_all_gather_inputs for t in ts
+            ]
+        else:
+            all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
+        inp_split_sizes = [t.numel() for t in all_gather_inputs]
+        all_gather_input_numel = sum(inp_split_sizes)
+        # 分配 allgather output 的 1-D flat buffer，长度等于本 rank 元素数 × world_size。
+        # 经 all_gather_comm.allocate (all_gather_comm FSDPParamGroup 初始化时绑定为 
+        # DefaultAllGather()，其继承自 DefaultAllocMixin 和 AllGather) 分配而非直接 
+        # torch.empty() (本地 cache allocator 分配，需要经：用户 buffer --> NCCL staging 
+        # buffer --> NVLink P2P GPU 间通信 / RDMA 跨机传输)。这是为了利用：
+        #  (1) NCCL user buffer registration：可原地读写，省掉 staging buffer 拷贝；
+        #  (2) 对称显存池 symmetric memory：NVLink P2P 场景，symm_mem 池分配的显存经过
+        #      rendezvous（symm_mem.rendezvous(output_tensor, group=...)，交换各 rank 
+        #      的内存句柄、建立映射）后，所有 rank 在相同偏移处看到同一块逻辑 buffer，每个 rank 
+        #      可以用 P2P store 直接写对端的显存 (省掉本地 staging buffer 写入，支持 NVLink 
+        #      SHARP (第三代 NVSwitch 交换芯片开始提供) 一对多组播，发送方向组播地址写一份，
+        #      NVSwitch 在转发时将其同时排入组播组内所有目标端口的输出队列)。
+        all_gather_output = all_gather_comm.allocate(
+            (all_gather_input_numel * world_size,), dtype=dtype, device=device
+        )
+        # 该函数内部进行 all_gather_input = all_gather_output.narrow(0, 
+        # all_gather_input_numel * rank, all_gather_input_numel)，将输入构建为输出 
+        # 的一个 narrow 视图，不分配任何新显存。
+        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+            all_gather_inputs,
+            all_gather_output,
+            inp_split_sizes,
+            all_gather_input_numel,
+            rank,
+        )
+        del param_all_gather_inputs
+    # allgather stream 等待 copy-in stream 完成 (有数据依赖)，不阻塞 host
+    all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    with device_handle.stream(all_gather_stream):
+        # 在 allgather stream 上进行 sync/async allgather 通信
+        all_gather_work = all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=group,
+            async_op=async_op,
+        )
+        all_gather_event = all_gather_stream.record_event()   # 标识完成的 event
+        return AllGatherResult(
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,    # work.wait() 标志 join 并 c10d 层收尾，work 同时支持错误上报
+            param_all_gather_input_dtypes,
+            param_all_gather_input_numels,
+            inp_split_sizes,
+        )
+
+```
+
+ 3. 去 padding 获得 unsharded 参数：
 
 
 ### 2.4.3. TransformerEngine
