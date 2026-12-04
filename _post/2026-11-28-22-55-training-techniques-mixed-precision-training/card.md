@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
-tags: ["Training", "CatchUp"]
-updated: "2026-12-02 23:40:46 +0800"
+tags: ["Training", "CatchUp", "MixedPrecision"]
+updated: "2026-12-04 11:43:18 +0800"
 ---
 
 # 1. 基础：浮点数据类型
