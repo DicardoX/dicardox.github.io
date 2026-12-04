@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
-tags: ["Training", "CatchUp"]
-updated: "2026-11-25 16:53:58 +0800"
+tags: ["Training", "CatchUp", "FSDP"]
+updated: "2026-12-04 11:43:52 +0800"
 ---
 
 # 1. ZeRO 系列
