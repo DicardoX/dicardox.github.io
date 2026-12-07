@@ -182,7 +182,8 @@
       <div class="post-cards" id="post-cards-list">
 {% assign last = pairs.size | minus: 1 %}
 {% for i in (0..last) %}
-        <article class="post-card" data-tags="{{ A_attr[i] | join: '||' | escape }}">
+{% assign pseg = A_path[i] | split: "/" %}
+        <article class="post-card" data-tags="{{ A_attr[i] | join: '||' | escape }}"{% if pseg.size > 2 %} data-dir="{{ pseg[1] | escape }}"{% endif %}>
           <header class="post-card__header" role="button" tabindex="0" aria-expanded="true">
             <svg class="post-card__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
             <div class="post-card__head-main">

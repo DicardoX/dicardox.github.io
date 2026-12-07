@@ -12,23 +12,74 @@
   var pendingAnchor = null;
 
   function syncView() {
-    var on = window.location.hash === POSTS_HASH;
-    if (on === postsOn) { return; }
-    postsOn = on;
-    if (on) {
-      savedScrollY = window.pageYOffset || 0;
-      document.body.classList.add('post-full');
-      window.scrollTo(0, 0);
-      typesetMath(document.getElementById('post-cards'));
-    } else {
-      document.body.classList.remove('post-full');
-      if (pendingAnchor) {
-        var target = document.getElementById(pendingAnchor);
-        pendingAnchor = null;
-        if (target && target.scrollIntoView) { target.scrollIntoView(); }
+    var parsed = parsePostsHash();
+    var on = parsed.on;
+    if (on !== postsOn) {
+      postsOn = on;
+      if (on) {
+        savedScrollY = window.pageYOffset || 0;
+        document.body.classList.add('post-full');
+        window.scrollTo(0, 0);
+        typesetMath(document.getElementById('post-cards'));
       } else {
-        window.scrollTo(0, savedScrollY);
+        document.body.classList.remove('post-full');
+        if (pendingAnchor) {
+          var target = document.getElementById(pendingAnchor);
+          pendingAnchor = null;
+          if (target && target.scrollIntoView) { target.scrollIntoView(); }
+        } else {
+          window.scrollTo(0, savedScrollY);
+        }
       }
+    }
+    // Deep link (#post-cards/<dir>): expand the linked card and scroll to it
+    if (postsOn && parsed.card) {
+      focusCard(parsed.card);
+    }
+  }
+
+  function parsePostsHash() {
+    var h = window.location.hash;
+    if (h === POSTS_HASH) { return { on: true, card: null }; }
+    if (h.indexOf(POSTS_HASH + '/') === 0) {
+      var slug = h.slice(POSTS_HASH.length + 1);
+      try { slug = decodeURIComponent(slug); } catch (e) { /* keep raw */ }
+      return { on: true, card: slug };
+    }
+    return { on: false, card: null };
+  }
+
+  // `cards` is assigned further below; hoisting keeps this safe during the
+  // early syncView() call on page load
+  function findCardBySlug(slug) {
+    if (!cards || !slug) { return null; }
+    for (var i = 0; i < cards.length; i++) {
+      if ((cards[i].getAttribute('data-dir') || '') === slug) { return cards[i]; }
+    }
+    return null;
+  }
+
+  function focusCard(slug) {
+    var card = findCardBySlug(slug);
+    if (!card) { return; }
+    var header = card.querySelector('.post-card__header');
+    if (header && card.classList.contains('is-collapsed')) {
+      toggleCard(card, header);
+    }
+    card.scrollIntoView();
+  }
+
+  // Keep the address bar in sync while browsing cards: an expanded card shows
+  // its shareable #post-cards/<dir> URL; collapsing restores #post-cards.
+  // replaceState avoids a hashchange round-trip and extra history entries.
+  function reflectCardHash(card) {
+    if (window.location.hash.indexOf(POSTS_HASH) !== 0) { return; }
+    var base = window.location.pathname + window.location.search;
+    var dir = card.getAttribute('data-dir');
+    if (!card.classList.contains('is-collapsed') && dir) {
+      history.replaceState(null, '', base + POSTS_HASH + '/' + encodeURIComponent(dir));
+    } else if (window.location.hash.indexOf(POSTS_HASH + '/') === 0) {
+      history.replaceState(null, '', base + POSTS_HASH);
     }
   }
 
@@ -110,6 +161,9 @@
   fixImageScale(cardsEl);
   typesetMath(cardsEl);
 
+  // Deep link on initial load (#post-cards/<dir>): expand + scroll to the card
+  syncView();
+
   // kramdown parses any block-opening line containing a pipe as a table, so a
   // paragraph whose math uses |x| (absolute value) arrives as a headerless
   // <table> with the text between pipes split into cells. Reassemble such
@@ -151,6 +205,7 @@
   function toggleCard(card, header) {
     var collapsed = card.classList.toggle('is-collapsed');
     header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    reflectCardHash(card);
   }
 
   var displays = {};
@@ -1244,6 +1299,7 @@
     var article = document.createElement('article');
     article.className = 'post-card is-collapsed';
     article.setAttribute('data-tags', keys.join('||'));
+    article.setAttribute('data-dir', opts.dir || '');
     article.innerHTML =
       '<header class="post-card__header" role="button" tabindex="0" aria-expanded="false">'
       + '<svg class="post-card__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>'
@@ -1302,6 +1358,9 @@
     var oldKeys = i !== -1 ? cardTags[i] : [];
 
     card.setAttribute('data-tags', keys.join('||'));
+    if (opts.dir) {
+      card.setAttribute('data-dir', opts.dir);
+    }
     if (opts.path) {
       Array.prototype.forEach.call(card.querySelectorAll('[data-path]'), function (el) {
         el.setAttribute('data-path', opts.path);
