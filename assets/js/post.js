@@ -107,6 +107,7 @@
 
   // Render LaTeX math in the statically built card bodies
   fixMathTables(cardsEl);
+  fixImageScale(cardsEl);
   typesetMath(cardsEl);
 
   // kramdown parses any block-opening line containing a pipe as a table, so a
@@ -127,6 +128,23 @@
       var p = document.createElement('p');
       p.innerHTML = rows.join('\n');
       tbl.parentNode.replaceChild(p, tbl);
+    });
+  }
+
+  // Image scale: ![alt](figures/x.png#0.7) renders the image at 0.7x the card
+  // body width. The fragment is stripped from the src so it never reaches the
+  // image request.
+  function fixImageScale(container) {
+    if (!container) { return; }
+    Array.prototype.forEach.call(container.querySelectorAll('img'), function (img) {
+      var src = img.getAttribute('src') || '';
+      var hash = src.indexOf('#');
+      if (hash === -1) { return; }
+      var scale = parseFloat(src.slice(hash + 1));
+      if (!(scale > 0) || !isFinite(scale)) { return; }
+      img.style.width = (scale * 100) + '%';
+      img.style.maxWidth = (scale * 100) + '%';
+      img.setAttribute('src', src.slice(0, hash));
     });
   }
 
@@ -680,6 +698,7 @@
     if (previewEl && bodyInput) {
       var v = bodyInput.value.trim();
       previewEl.innerHTML = v ? mdRender(v) : '<span class="post-editor__preview-empty">Nothing to preview</span>';
+      fixImageScale(previewEl);
       rewriteFigures(previewEl, editingDir());
       typesetMath(previewEl);
     }
@@ -1248,6 +1267,7 @@
 
     cardsEl.insertBefore(article, cardsEl.firstChild);
     var newBodyEl = article.querySelector('.post-card__body');
+    fixImageScale(newBodyEl);
     rewriteFigures(newBodyEl, opts.dir);
     typesetMath(newBodyEl);
     cards.push(article);
@@ -1315,6 +1335,7 @@
     var bodyEl = card.querySelector('.post-card__body');
     if (bodyEl) {
       bodyEl.innerHTML = mdRender(opts.body);
+      fixImageScale(bodyEl);
       rewriteFigures(bodyEl, opts.dir);
       typesetMath(bodyEl);
     }
