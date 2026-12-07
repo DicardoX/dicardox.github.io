@@ -378,6 +378,15 @@ $post-text: #1f2328;
     color: $post-accent-fg;
   }
 
+  /* Figures render centered; inline width/max-width from the #scale
+     fragment still apply */
+  img {
+    display: block;
+    max-width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
   code {
     background: rgba(175, 184, 193, 0.2);
     color: inherit;
@@ -923,7 +932,10 @@ body.post-full.post-admin .post-fab {
   }
 
   img {
+    display: block;
     max-width: 100%;
+    margin-left: auto;
+    margin-right: auto;
   }
 
   table {
