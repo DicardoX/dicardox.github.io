@@ -159,6 +159,7 @@
   // Render LaTeX math in the statically built card bodies
   fixMathTables(cardsEl);
   fixImageScale(cardsEl);
+  addImageCaptions(cardsEl);
   typesetMath(cardsEl);
 
   // Deep link on initial load (#post-cards/<dir>): expand + scroll to the card
@@ -199,6 +200,22 @@
       img.style.width = (scale * 100) + '%';
       img.style.maxWidth = (scale * 100) + '%';
       img.setAttribute('src', src.slice(0, hash));
+    });
+  }
+
+  // Image captions: the alt text of ![caption](figures/x.png) is shown as a
+  // centered muted line below the image; images with an empty alt get none
+  function addImageCaptions(container) {
+    if (!container) { return; }
+    Array.prototype.forEach.call(container.querySelectorAll('img'), function (img) {
+      var alt = (img.getAttribute('alt') || '').trim();
+      if (!alt) { return; }
+      var cap = document.createElement('span');
+      cap.className = 'post-card__caption';
+      cap.textContent = alt;
+      if (img.parentNode) {
+        img.parentNode.insertBefore(cap, img.nextSibling);
+      }
     });
   }
 
@@ -798,6 +815,7 @@
       var v = bodyInput.value.trim();
       previewEl.innerHTML = v ? mdRender(v) : '<span class="post-editor__preview-empty">Nothing to preview</span>';
       fixImageScale(previewEl);
+      addImageCaptions(previewEl);
       rewriteFigures(previewEl, editingDir());
       typesetMath(previewEl);
     }
@@ -969,7 +987,10 @@
           if (!editing && sha) { tempFigures.push({ name: name, sha: sha }); }
           figureData[rel] = dataUrl;
           addFigureRow(rel, path);
-          insertAtCursor(bodyInput, '![' + stem.replace(/[\[\]]/g, '') + '](' + rel + ')');
+          insertAtCursor(bodyInput, '![](' + rel + ')');
+          // Place the cursor inside the brackets so the caption (alt) can be
+          // typed right away
+          bodyInput.selectionStart = bodyInput.selectionEnd = bodyInput.selectionStart - rel.length - 3;
           if (previewOpen) { renderPreview(); }
           refreshHeatmap();
         })
@@ -1369,6 +1390,7 @@
     cardsEl.insertBefore(article, cardsEl.firstChild);
     var newBodyEl = article.querySelector('.post-card__body');
     fixImageScale(newBodyEl);
+    addImageCaptions(newBodyEl);
     rewriteFigures(newBodyEl, opts.dir);
     typesetMath(newBodyEl);
     cards.push(article);
@@ -1440,6 +1462,7 @@
     if (bodyEl) {
       bodyEl.innerHTML = mdRender(opts.body);
       fixImageScale(bodyEl);
+      addImageCaptions(bodyEl);
       rewriteFigures(bodyEl, opts.dir);
       typesetMath(bodyEl);
     }

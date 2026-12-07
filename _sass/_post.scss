@@ -448,6 +448,18 @@ $post-text: #1f2328;
   }
 }
 
+/* Image captions (the alt text shown below a figure) */
+.post-card__body .post-card__caption,
+.post-editor__preview-inner .post-card__caption {
+  display: block;
+  margin-top: 2px;
+  margin-bottom: 0.6em;
+  color: $post-muted;
+  font-size: 0.85em;
+  line-height: 1.5;
+  text-align: center;
+}
+
 /* Code blocks in the instant preview shown right after add/edit (the kramdown
    + rouge markup replaces it once the site rebuilds) */
 .post-preview-code {
