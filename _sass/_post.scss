@@ -649,6 +649,29 @@ body.post-admin .post-card__menu {
   }
 }
 
+.post-card__copylink {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: $post-text;
+  font-family: inherit;
+  font-size: 0.85em;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover {
+    background: $post-hover-bg;
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+}
+
 .post-card__delete {
   display: block;
   width: 100%;

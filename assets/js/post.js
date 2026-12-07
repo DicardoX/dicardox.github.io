@@ -202,6 +202,44 @@
     });
   }
 
+  // Copy the card's shareable #post-cards/<dir> URL to the clipboard, with a
+  // short feedback on the menu item before the menu closes
+  function copyCardLink(btn, card) {
+    var dir = card.getAttribute('data-dir');
+    var base = window.location.origin + window.location.pathname;
+    var url = dir ? base + POSTS_HASH + '/' + encodeURIComponent(dir) : base + POSTS_HASH;
+    copyText(url).then(function (ok) {
+      btn.textContent = ok ? 'Copied!' : 'Copy failed';
+      setTimeout(function () {
+        btn.textContent = 'Copy link';
+        closeAllMenus();
+      }, 1200);
+    });
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(
+        function () { return true; },
+        function () { return legacyCopy(text); }
+      );
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  function legacyCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { /* ignore */ }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
   function toggleCard(card, header) {
     var collapsed = card.classList.toggle('is-collapsed');
     header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
@@ -285,11 +323,13 @@
       var kebab = null;
       var edit = null;
       var del = null;
+      var copylink = null;
       while (node && node !== cardsEl) {
         if (node.classList) {
           if (!chip && node.classList.contains('post-chip')) { chip = node; }
           if (!edit && node.classList.contains('post-card__edit')) { edit = node; }
           if (!del && node.classList.contains('post-card__delete')) { del = node; }
+          if (!copylink && node.classList.contains('post-card__copylink')) { copylink = node; }
           if (!kebab && node.classList.contains('post-card__kebab')) { kebab = node; }
           if (!header && node.classList.contains('post-card__header')) { header = node; }
           if (!card && node.classList.contains('post-card')) { card = node; }
@@ -302,6 +342,10 @@
       }
       if (del) {
         handleDelete(del, card);
+        return;
+      }
+      if (copylink) {
+        copyCardLink(copylink, card);
         return;
       }
       if (kebab) {
@@ -1313,6 +1357,7 @@
       + '</button>'
       + '<span class="post-card__dropdown" hidden>'
       + '<button type="button" class="post-card__edit" data-path="' + escapeHtml(opts.path) + '">Edit</button>'
+      + '<button type="button" class="post-card__copylink">Copy link</button>'
       + '<button type="button" class="post-card__delete" data-path="' + escapeHtml(opts.path) + '">Delete</button>'
       + '</span>'
       + '</span>'
