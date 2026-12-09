@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-09 00:50:05 +0800"
+updated: "2026-12-09 23:48:47 +0800"
 ---
 
 # 1. ZeRO1
@@ -22,7 +22,32 @@ updated: "2026-12-09 00:50:05 +0800"
 
 ### 3.1.1. FSDP Unit 构造
 
-TBD
+FSDP 通过`fully_shard(module)`来定义一个 unit：
+
+```python
+@contract(state_cls=FSDPState)          # 给 module 挂上 1:1 的 FSDPState，可用 fully_shard.state(module) 取
+def fully_shard(module, *, mesh=None, reshard_after_forward=None,
+                shard_placement_fn=None, mp_policy=MixedPrecisionPolicy(),
+                offload_policy=OffloadPolicy(), ignored_params=None, dp_mesh_dims=None):
+    _validate_module(module, "fully_shard")                      # 拒绝无 forward 的容器
+    mesh = mesh or _init_default_mesh()                          # 默认全局 1D mesh
+    _validate_mesh(mesh, dp_mesh_dims)
+    mesh_info = _get_mesh_info(mesh, dp_mesh_dims)               # 1D→FSDPMeshInfo；2D→HSDPMeshInfo；纯 replicate→DDPMeshInfo
+    device = _get_device_from_mesh(mesh)
+    auto_reshard_after_forward = reshard_after_forward is None   # None→先按 True 构造，lazy init 再把 root 改成 False
+    post_forward_mesh_info = _get_post_forward_mesh_info(        # int M → 构造 M 卡子组的 HSDPMeshInfo
+        reshard_after_forward if not auto_reshard_after_forward else True, mesh_info)
+    arg_module, modules, managed_modules, params, buffers = _get_modules_and_states(
+        module, device, ignored_params)
+    state = fully_shard.state(modules[0])                        # contract 创建的 FSDPState
+    state.init(modules, device, mp_policy, auto_reshard_after_forward)
+    _init_param_group(state, params, modules, mesh_info, post_forward_mesh_info,
+                      device, shard_placement_fn, mp_policy, offload_policy, ...)
+    for m in managed_modules:                                    # Dynamo 标记
+        m._is_fsdp_managed_module = True; m._fsdp_use_orig_params = True
+    _apply_to_module(modules, cls_to_fsdp_cls, FSDPModule, "FSDP", _unimplemented_deepcopy)
+    return arg_module                                            # in-place 返回
+```
 
 ### 3.1.2. Copy-In 准备 All-Gather Inputs
 
