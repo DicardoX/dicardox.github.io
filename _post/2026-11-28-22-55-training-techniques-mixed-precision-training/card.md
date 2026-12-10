@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp", "MixedPrecision"]
-updated: "2026-12-04 11:43:18 +0800"
+updated: "2026-12-10 18:03:18 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -226,7 +226,7 @@ class FSDPParam:
 
 在 allgather 准备阶段，FSDP 分配`param_dtype`类型的 buffer，**再将原数据类型 (e.g., FP32) 的参数分片 copy 进去 (隐式 cast 为`param_dtype`)，再走`param_dtype`类型的 allgather**；输出即`param_dtype`类型的 unsharded 参数，去 padding (由 ranks 均分引入) 后用作前反向计算。前向后，若 `reshard_after_forward=True` (默认为`True`)，则会释放这份`param_dtype`类型的 unsharded 参数 (反向 pre-backward 时重新 allgather 一次)：
 
- 1. **copy-in 准备 allgather inputs** (FSDP2 中`FSDPParam`管理单个`nn.Parameter`，即一个 weight 或一个 bias；一个`FSDPParamGroup`包含多个`FSDPParam`，由`fully_shard(module)`创建并定义边界)：
+1. **copy-in 准备 allgather inputs** (FSDP2 中`FSDPParam`管理单个`nn.Parameter`，即一个 weight 或一个 bias；一个`FSDPParamGroup`包含多个`FSDPParam`，由`fully_shard(module)`创建并定义边界)：
 
 ```python
 # torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
@@ -295,7 +295,7 @@ def _get_param_all_gather_inputs(
     return param_all_gather_inputs
 ```
 
- 2. **param allgather** (`FSDPParamGroup`内所有参数分片，经`_foreach_copy_`拼进一个 flat buffer，只发一次 `all_gather_comm`)：
+2. **param allgather** (`FSDPParamGroup`内所有参数分片，经`_foreach_copy_`拼进一个 flat buffer，只发一次 `all_gather_comm`)：
 
 ```python
 @torch.no_grad()
@@ -374,7 +374,7 @@ def foreach_all_gather(
 
 ```
 
- 3. **allgather copy-out + 去 padding 获得 unsharded 参数**：
+3. **allgather copy-out + 去 padding 获得 unsharded 参数**：
 
 ```python
 @torch.no_grad()
