@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-10 17:43:47 +0800"
+updated: "2026-12-10 17:57:41 +0800"
 ---
 
 # 1. ZeRO1
@@ -95,7 +95,8 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=None,
     _init_param_group(state, params, modules, mesh_info, post_forward_mesh_info,
                       device, shard_placement_fn, mp_policy, offload_policy, ...)
     # 打 Dynamo 标记：torch.compile 据此识别 FSDP 管辖模块，走 orig_params 
-    # 图处理路径 ()。
+    # 图处理路径，参数在图中保持 "每参数独立、原始 FQN (Fully Qualified Name，
+    # 例如 encoder.layer1.weight)" 的形态，而非被打平。
     for m in managed_modules:
         m._is_fsdp_managed_module = True; m._fsdp_use_orig_params = True
     _apply_to_module(modules, cls_to_fsdp_cls, FSDPModule, "FSDP", _unimplemented_deepcopy)
