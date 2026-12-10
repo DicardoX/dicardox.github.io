@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-10 17:57:41 +0800"
+updated: "2026-12-10 18:10:21 +0800"
 ---
 
 # 1. ZeRO1
@@ -25,6 +25,8 @@ updated: "2026-12-10 17:57:41 +0800"
 FSDP 通过`fully_shard(module)`来定义一个 unit：
 
 ```python
+# torch/distributed/fsdp/_fully_shard/_fully_shard.py
+
 # ``@contract`` 给 module 挂上 FSDPState，可用 fully_shard.state(module) 取
 @contract(state_cls=FSDPState)
 def fully_shard(module, *, mesh=None, reshard_after_forward=None,
@@ -105,15 +107,207 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=None,
 
 ### 3.1.2. Copy-In 准备 All-Gather Inputs
 
-TBD
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
+@torch.no_grad()
+def _get_param_all_gather_inputs(
+    fsdp_params: list[FSDPParam],
+) -> list[list[torch.Tensor]]:
+    # Intentionally try to run a fast-path that bypasses abstractions for the
+    # common FSDP case of bf16/fp32 mixed precision in order to use foreach
+    # copy for lower CPU overhead and more efficient copying in eager
+    def use_foreach_copy(fsdp_param: FSDPParam) -> bool:
+        return (
+            fsdp_param.param_dtype is not None                    # 混合精度开启
+            and not fsdp_param.offload_to_cpu                     # 非 CPU offload
+            and not hasattr(fsdp_param._sharded_local_tensor, "fsdp_pre_all_gather")
+            and not fsdp_param.needs_nonzero_dim_padding          # 无非零维 padding  
+        )
+
+    param_all_gather_inputs: list[list[torch.Tensor]] = [[] for _ in fsdp_params]
+    foreach_copy_indices: list[int] = []
+    foreach_copy_inputs: list[torch.Tensor] = []
+    foreach_copy_input_numels: list[int] = []
+
+    # 1st pass: for foreach-copy parameters, get inputs and metadata for the
+    # foreach copy, and for the others, actually get their all-gather inputs
+    for i, fsdp_param in enumerate(fsdp_params):
+        if use_foreach_copy(fsdp_param):
+            foreach_copy_indices.append(i)
+            # 按参数当前状态选源分片：(1) SHARDED (常规)：_sharded_param_data，即 FP32 分片
+            # 的 1-D flat 视图 (含 padding)；(2) SHARDED_POST_FORWARD (前向后已按更小 mesh 
+            # reshard，通过设置 reshard_after_forward 为整数 M 实现，每个 rank 改为持有 
+            # 1 / M 份参数)：取 post-forward 分片。
+            all_gather_input = (
+                fsdp_param._sharded_param_data
+                if fsdp_param.sharded_state == ShardedState.SHARDED
+                else cast(torch.Tensor, fsdp_param._sharded_post_forward_param_data)
+            )
+            foreach_copy_inputs.append(all_gather_input)
+            foreach_copy_input_numels.append(all_gather_input.numel())
+        else:
+            # 直接调 FSDPParam.all_gather_inputs property 触发扩展变换 (tensor subclass 
+            # (如量化参数) 自带 pre-all-gather 变换)、CPU offload H2D 拷贝、非零维 sharding 
+            # 的 padding (顺带 cast 到 param_dtype)、逐参数显式 cast (每个参数一个 kernel)。
+            param_all_gather_inputs[i] = fsdp_param.all_gather_inputs
+
+    # 2nd pass: use foreach copy to compute the remaining all-gather inputs
+    if foreach_copy_inputs:
+        # 从第一个 fast-path param 分片获取 dtype 和 device，分配一个 param_dtype 
+        # 的一维大 buffer，大小等于所有 fast-path param 分片元素数之和。
+        fsdp_param_0 = fsdp_params[foreach_copy_indices[0]]
+        param_dtype, device = fsdp_param_0.param_dtype, fsdp_param_0.device
+        flat_foreach_copy_input = torch.empty(
+            (sum(foreach_copy_input_numels),), device=device, dtype=param_dtype
+        )
+        # 把大 buffer 按各 param 分片的元素数切分 (视图操作，无实际拷贝)
+        splits = torch.split(flat_foreach_copy_input, foreach_copy_input_numels)
+        # 调用 torch foreach copy 进行 FP32 分片 --> param_dtype buffer 的批量拷贝。
+        # _foreach_copy_ 沿用 copy_ 的语义 (拷贝 + 隐式 dtype 转换)，但所有参数合并成 
+        # 一次 multi-tensor-apply kernel。
+        torch._foreach_copy_(splits, foreach_copy_inputs)
+        # 更新各 fast-path param 的 allgather inputs
+        for i, split in zip(foreach_copy_indices, splits):
+            param_all_gather_inputs[i] = [split]
+
+    return param_all_gather_inputs
+```
 
 ### 3.1.3. 参数 All-Gather 和计算 Overlap
 
-TBD
+Copy-in 和 allgather 分别使用两个独立的 CUDA stream，从而和计算 stream overlap。
+
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
+@torch.no_grad()
+def foreach_all_gather(
+    fsdp_params: list[FSDPParam],
+    group: dist.ProcessGroup,
+    async_op: bool,
+    all_gather_copy_in_stream: torch.Stream,
+    all_gather_stream: torch.Stream,
+    device: torch.device,
+    all_gather_comm: AllGather,
+) -> AllGatherResult | None:
+    ...
+    with device_handle.stream(all_gather_copy_in_stream):
+        # 进入 copy-in stream，获取该 rank 上 param allgather 的 inputs
+        param_all_gather_inputs = _get_param_all_gather_inputs(fsdp_params)
+        (
+            param_all_gather_input_dtypes,
+            param_all_gather_input_numels,
+            dtype,
+        ) = _get_all_gather_input_metadatas(param_all_gather_inputs)
+        # 把"每参数一个列表"拍平成单一列表
+        if dtype == torch.uint8:
+            all_gather_inputs = [
+                t.view(torch.uint8) for ts in param_all_gather_inputs for t in ts
+            ]
+        else:
+            all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
+        inp_split_sizes = [t.numel() for t in all_gather_inputs]
+        all_gather_input_numel = sum(inp_split_sizes)
+        # 分配 allgather output 的 1-D flat buffer，长度等于本 rank 元素数 × world_size。
+        # 经 all_gather_comm.allocate (all_gather_comm FSDPParamGroup 初始化时绑定为 
+        # DefaultAllGather()，其继承自 DefaultAllocMixin 和 AllGather) 分配而非直接 
+        # torch.empty() (本地 cache allocator 分配，需要经：用户 buffer --> NCCL staging 
+        # buffer --> NVLink P2P GPU 间通信 / RDMA 跨机传输)。这是为了利用：
+        #  (1) NCCL user buffer registration：可原地读写，省掉 staging buffer 拷贝；
+        #  (2) 对称显存池 symmetric memory：NVLink P2P 场景，symm_mem 池分配的显存经过
+        #      rendezvous（symm_mem.rendezvous(output_tensor, group=...)，交换各 rank 
+        #      的内存句柄、建立映射）后，所有 rank 在相同偏移处看到同一块逻辑 buffer，每个 rank 
+        #      可以用 P2P store 直接写对端的显存 (省掉本地 staging buffer 写入，支持 NVLink 
+        #      SHARP (第三代 NVSwitch 交换芯片开始提供) 一对多组播，发送方向组播地址写一份，
+        #      NVSwitch 在转发时将其同时排入组播组内所有目标端口的输出队列)。
+        all_gather_output = all_gather_comm.allocate(
+            (all_gather_input_numel * world_size,), dtype=dtype, device=device
+        )
+        # 该函数内部进行 all_gather_input = all_gather_output.narrow(0, 
+        # all_gather_input_numel * rank, all_gather_input_numel)，将输入构建为输出 
+        # 的一个 narrow 视图，不分配任何新显存。
+        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+            all_gather_inputs,
+            all_gather_output,
+            inp_split_sizes,
+            all_gather_input_numel,
+            rank,
+        )
+        del param_all_gather_inputs
+    # allgather stream 等待 copy-in stream 完成 (有数据依赖)，不阻塞 host
+    all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    with device_handle.stream(all_gather_stream):
+        # 在 allgather stream 上进行 sync/async allgather 通信
+        all_gather_work = all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=group,
+            async_op=async_op,
+        )
+        all_gather_event = all_gather_stream.record_event()   # 标识完成的 event
+        return AllGatherResult(
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,    # work.wait() 标志 join 并 c10d 层收尾，work 同时支持错误上报
+            param_all_gather_input_dtypes,
+            param_all_gather_input_numels,
+            inp_split_sizes,
+        )
+
+```
 
 ### 3.1.4. All-Gather 结果 Copy-Out + 去 Padding
 
-TBD
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
+@torch.no_grad()
+def foreach_all_gather_copy_out(
+    all_gather_result: AllGatherResult,
+    fsdp_params: list[FSDPParam],
+    group: dist.ProcessGroup,
+    *,
+    all_gather_output_fn: Callable = _default_all_gather_output_fn,
+) -> None:
+    # 等待 allgather 通信完成
+    _wait_all_gather(all_gather_result)
+    all_gather_output = all_gather_result.all_gather_output
+    device, world_size = all_gather_output.device, group.size()
+    outputs: list[torch.Tensor] = []
+    outer_sizes: list[int] = []
+    # 逐参数准备输出 buffer
+    for fsdp_param, numels, dtypes in zip(
+        fsdp_params,
+        all_gather_result.param_all_gather_input_numels,
+        all_gather_result.param_all_gather_input_dtypes,
+    ):
+        fsdp_param.init_all_gather_outputs(numels, dtypes, world_size, device)
+        fsdp_param.alloc_all_gather_outputs()
+        outputs.extend(fsdp_param.all_gather_outputs)
+        for layout in fsdp_param.all_gather_output_layouts:
+            outer_sizes.append(layout.outer_size)
+    if all_gather_output.numel() == 0:
+        return  # nothing was gathered
+    non_inference_outputs = tuple([t for t in outputs if not t.is_inference()])
+    # Views share their base's version counter
+    with torch.autograd._unsafe_preserve_version_counter(non_inference_outputs):
+        # See Note [All-gather output fn]
+        # 在这里进行去 padding，copy-out 在把 rank-major 数据写回各参数 buffer 时一并 
+        # 完成 padding 去除：(1) Shard(0)：padding 落在尾部（末几个 rank 的块里），
+        # 去 padding 等价于取前缀视图。举例来说，A(5,3) 按 4 卡切 Shard(0)：5 行分成
+        # 2/2/1/0，每卡补齐到 2 行，gather 出来是 24 个元素而非 15 个。那这里前缀视图
+        # 就是 output[:15].view(5,3)。这个过程是零拷贝的；(2) Shard(i>0)：padding 
+        # 嵌在每行块序列内部，如 C(2,5) 的 2/2/1/0 列分片，去 padding 等价于 
+        # drops_padding 路径，即逐行只拷有效元素。
+        all_gather_output_fn(
+            all_gather_output,
+            outputs,
+            split_sizes=all_gather_result.all_gather_input_split_sizes,
+            outer_sizes=outer_sizes,
+            world_size=world_size,
+        )
+```
 
 ### 3.1.5. Forward / Backward
 
