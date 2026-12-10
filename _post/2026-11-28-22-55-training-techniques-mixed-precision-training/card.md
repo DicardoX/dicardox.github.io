@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Mixed Precision Training"
 tags: ["Training", "CatchUp", "MixedPrecision"]
-updated: "2026-12-10 18:03:18 +0800"
+updated: "2026-12-10 18:11:47 +0800"
 ---
 
 # 1. 基础：浮点数据类型
@@ -298,6 +298,8 @@ def _get_param_all_gather_inputs(
 2. **param allgather** (`FSDPParamGroup`内所有参数分片，经`_foreach_copy_`拼进一个 flat buffer，只发一次 `all_gather_comm`)：
 
 ```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
 @torch.no_grad()
 def foreach_all_gather(
     fsdp_params: list[FSDPParam],
@@ -377,6 +379,8 @@ def foreach_all_gather(
 3. **allgather copy-out + 去 padding 获得 unsharded 参数**：
 
 ```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py
+
 @torch.no_grad()
 def foreach_all_gather_copy_out(
     all_gather_result: AllGatherResult,
