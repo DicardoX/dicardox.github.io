@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-10 23:46:31 +0800"
+updated: "2026-12-11 13:34:14 +0800"
 ---
 
 # 1. ZeRO1
@@ -311,6 +311,8 @@ def foreach_all_gather_copy_out(
 
 ### 3.1.5. Forward / Backward
 
+1. **Forward + backward hooks 注册**：
+
 在`fully_shard(module)`通过`state.init(modules, device, mp_policy, auto_reshard_after_forward)`为`modules`注册 forward hooks：
 
 ```python
@@ -356,6 +358,60 @@ class FSDPState(_State):
             )
             self._pre_forward_hook_handle = hook_handle
             self._post_forward_hook_handle = hook_handle
+```
+
+2. **Pre-forward 操作**：
+
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_state.py
+
+class FSDPState(_State):
+    ...
+    @_dynamo_disable
+    def _pre_forward(
+        self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if (
+            self._state_ctx.gradient_reduction_pending
+            or self._comm_ctx.active_gradient_reduction is not None
+        ):
+            raise RuntimeError(
+                "The previous gradient reduction must be waited on before forward"
+            )
+        # When composing with module-hook-based activation checkpointing, the
+        # pre-backward hook is responsible for the unshard
+        if self._training_state == TrainingState.PRE_BACKWARD:
+            with _spmd_no_typecheck():
+                # With nested FSDP and multiple forward passes before backward,
+                # the params might have been resharded by a previous post_backward.
+                # We need to ensure params are unsharded for AC recomputation.
+                for fsdp_param_group in self._fsdp_param_groups:
+                    if not fsdp_param_group.is_unsharded:
+                        fsdp_param_group.unshard()
+                        fsdp_param_group.wait_for_unshard()
+            return self._cast_forward_inputs(args, kwargs)
+
+        # With grouped ``fully_shard([a, b, ...])`` the pre-hook fires per
+        # module (so ``cast_forward_inputs`` and ``fsdp_param_group.pre_forward``
+        # run for each). Root setup and forward prefetch are one-shot, gated
+        # on the first module's entry.
+        with _spmd_no_typecheck():
+            state_first_in_pass = self._training_state != TrainingState.FORWARD
+            self._training_state = TrainingState.FORWARD
+            if state_first_in_pass:
+                args, kwargs = self._root_pre_forward(module, args, kwargs)
+        args, kwargs = self._cast_forward_inputs(args, kwargs)
+        for fsdp_param_group in self._fsdp_param_groups:
+            args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
+        with _spmd_no_typecheck():
+            if state_first_in_pass:
+                for fsdp_state in self._states_to_forward_prefetch:
+                    # Forward order (not reversed) to match forward execution
+                    # order; contrast with reversed() in _pre_backward.
+                    for target_param_group in fsdp_state._fsdp_param_groups:
+                        FSDPParamGroup._prefetch_unshard(target_param_group, "forward")
+            return args, kwargs
+
 ```
 
 
