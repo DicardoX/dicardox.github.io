@@ -313,106 +313,106 @@ def foreach_all_gather_copy_out(
 
 1. **Forward + backward hooks 注册**：
 
-在`fully_shard(module)`通过`state.init(modules, device, mp_policy, auto_reshard_after_forward)`为`modules`注册 forward hooks：
+   在`fully_shard(module)`通过`state.init(modules, device, mp_policy, auto_reshard_after_forward)`为`modules`注册 forward hooks：
 
-```python
-# torch/distributed/fsdp/_fully_shard/_fsdp_state.py
+   ```python
+   # torch/distributed/fsdp/_fully_shard/_fsdp_state.py
 
-class FSDPState(_State):
-    ...
-    # Define a separate init since `__init__` is called in the contract
-    def init(
-        self,
-        modules: tuple[nn.Module, ...],
-        device: torch.device,
-        mp_policy: MixedPrecisionPolicy,
-        auto_reshard_after_forward: bool,
-    ) -> None:
-        # 把本 state 登记进每个 root module
-        for module in modules:
-            _insert_module_state(module, self)
-        self._modules = modules
-        self._device = device
-        self._device_handle = _get_device_handle(device.type)
-        self._mp_policy = replace(mp_policy, param_dtype_override_fn=None)
-        self._auto_reshard_after_forward = auto_reshard_after_forward
-        if len(modules) == 1:
-            # 注册单 module pre/post forward hook
-            self._pre_forward_hook_handle = modules[0].register_forward_pre_hook(
-                self._pre_forward, prepend=True, with_kwargs=True
-            )
-            self._post_forward_hook_handle = modules[0].register_forward_hook(
-                self._post_forward, prepend=False
-            )
-        else:
-            # 多 modules 给每个 module 分别挂 pre/post forward hook，
-            # pre-hook 首次触发时填满 _modules_to_run_forward，post-hook 
-            # 每触发一次移除一个 module，清空后执行完整的 _post_forward 
-            # (reshard + 挂反向 hook)。
-            hook_handle = _register_group_forward_hooks(
-                modules,
-                self._pre_forward,
-                self._post_forward,
-                self._modules_to_run_forward,
-                self._cast_output_dtype,
-            )
-            self._pre_forward_hook_handle = hook_handle
-            self._post_forward_hook_handle = hook_handle
-```
+   class FSDPState(_State):
+       ...
+       # Define a separate init since `__init__` is called in the contract
+       def init(
+           self,
+           modules: tuple[nn.Module, ...],
+           device: torch.device,
+           mp_policy: MixedPrecisionPolicy,
+           auto_reshard_after_forward: bool,
+       ) -> None:
+           # 把本 state 登记进每个 root module
+           for module in modules:
+               _insert_module_state(module, self)
+           self._modules = modules
+           self._device = device
+           self._device_handle = _get_device_handle(device.type)
+           self._mp_policy = replace(mp_policy, param_dtype_override_fn=None)
+           self._auto_reshard_after_forward = auto_reshard_after_forward
+           if len(modules) == 1:
+               # 注册单 module pre/post forward hook
+               self._pre_forward_hook_handle = modules[0].register_forward_pre_hook(
+                   self._pre_forward, prepend=True, with_kwargs=True
+               )
+               self._post_forward_hook_handle = modules[0].register_forward_hook(
+                   self._post_forward, prepend=False
+               )
+           else:
+               # 多 modules 给每个 module 分别挂 pre/post forward hook，
+               # pre-hook 首次触发时填满 _modules_to_run_forward，post-hook 
+               # 每触发一次移除一个 module，清空后执行完整的 _post_forward 
+               # (reshard + 挂反向 hook)。
+               hook_handle = _register_group_forward_hooks(
+                   modules,
+                   self._pre_forward,
+                   self._post_forward,
+                   self._modules_to_run_forward,
+                   self._cast_output_dtype,
+               )
+               self._pre_forward_hook_handle = hook_handle
+               self._post_forward_hook_handle = hook_handle
+   ```
 
 2. **Pre-forward 操作**：
 
-```python
-# torch/distributed/fsdp/_fully_shard/_fsdp_state.py
+   ```python
+   # torch/distributed/fsdp/_fully_shard/_fsdp_state.py
 
-class FSDPState(_State):
-    ...
-    @_dynamo_disable
-    def _pre_forward(
-        self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        if (
-            self._state_ctx.gradient_reduction_pending
-            or self._comm_ctx.active_gradient_reduction is not None
-        ):
-            raise RuntimeError(
-                "The previous gradient reduction must be waited on before forward"
-            )
-        # When composing with module-hook-based activation checkpointing, the
-        # pre-backward hook is responsible for the unshard
-        if self._training_state == TrainingState.PRE_BACKWARD:
-            with _spmd_no_typecheck():
-                # With nested FSDP and multiple forward passes before backward,
-                # the params might have been resharded by a previous post_backward.
-                # We need to ensure params are unsharded for AC recomputation.
-                for fsdp_param_group in self._fsdp_param_groups:
-                    if not fsdp_param_group.is_unsharded:
-                        fsdp_param_group.unshard()
-                        fsdp_param_group.wait_for_unshard()
-            return self._cast_forward_inputs(args, kwargs)
+   class FSDPState(_State):
+       ...
+       @_dynamo_disable
+       def _pre_forward(
+           self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+       ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+           if (
+               self._state_ctx.gradient_reduction_pending
+               or self._comm_ctx.active_gradient_reduction is not None
+           ):
+               raise RuntimeError(
+                   "The previous gradient reduction must be waited on before forward"
+               )
+           # When composing with module-hook-based activation checkpointing, the
+           # pre-backward hook is responsible for the unshard
+           if self._training_state == TrainingState.PRE_BACKWARD:
+               with _spmd_no_typecheck():
+                   # With nested FSDP and multiple forward passes before backward,
+                   # the params might have been resharded by a previous post_backward.
+                   # We need to ensure params are unsharded for AC recomputation.
+                   for fsdp_param_group in self._fsdp_param_groups:
+                       if not fsdp_param_group.is_unsharded:
+                           fsdp_param_group.unshard()
+                           fsdp_param_group.wait_for_unshard()
+               return self._cast_forward_inputs(args, kwargs)
 
-        # With grouped ``fully_shard([a, b, ...])`` the pre-hook fires per
-        # module (so ``cast_forward_inputs`` and ``fsdp_param_group.pre_forward``
-        # run for each). Root setup and forward prefetch are one-shot, gated
-        # on the first module's entry.
-        with _spmd_no_typecheck():
-            state_first_in_pass = self._training_state != TrainingState.FORWARD
-            self._training_state = TrainingState.FORWARD
-            if state_first_in_pass:
-                args, kwargs = self._root_pre_forward(module, args, kwargs)
-        args, kwargs = self._cast_forward_inputs(args, kwargs)
-        for fsdp_param_group in self._fsdp_param_groups:
-            args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
-        with _spmd_no_typecheck():
-            if state_first_in_pass:
-                for fsdp_state in self._states_to_forward_prefetch:
-                    # Forward order (not reversed) to match forward execution
-                    # order; contrast with reversed() in _pre_backward.
-                    for target_param_group in fsdp_state._fsdp_param_groups:
-                        FSDPParamGroup._prefetch_unshard(target_param_group, "forward")
-            return args, kwargs
+           # With grouped ``fully_shard([a, b, ...])`` the pre-hook fires per
+           # module (so ``cast_forward_inputs`` and ``fsdp_param_group.pre_forward``
+           # run for each). Root setup and forward prefetch are one-shot, gated
+           # on the first module's entry.
+           with _spmd_no_typecheck():
+               state_first_in_pass = self._training_state != TrainingState.FORWARD
+               self._training_state = TrainingState.FORWARD
+               if state_first_in_pass:
+                   args, kwargs = self._root_pre_forward(module, args, kwargs)
+           args, kwargs = self._cast_forward_inputs(args, kwargs)
+           for fsdp_param_group in self._fsdp_param_groups:
+               args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
+           with _spmd_no_typecheck():
+               if state_first_in_pass:
+                   for fsdp_state in self._states_to_forward_prefetch:
+                       # Forward order (not reversed) to match forward execution
+                       # order; contrast with reversed() in _pre_backward.
+                       for target_param_group in fsdp_state._fsdp_param_groups:
+                           FSDPParamGroup._prefetch_unshard(target_param_group, "forward")
+               return args, kwargs
 
-```
+   ```
 
 
 ### 3.1.6. 临时参数释放 / 按策略缓存
