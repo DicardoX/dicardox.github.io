@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-11 13:34:14 +0800"
+updated: "2026-12-12 11:34:15 +0800"
 ---
 
 # 1. ZeRO1
@@ -367,7 +367,7 @@ def foreach_all_gather_copy_out(
 
    class FSDPState(_State):
        ...
-       @_dynamo_disable
+       @_dynamo_disable      # 不进编译图，eager 执行
        def _pre_forward(
            self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
        ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -378,6 +378,8 @@ def foreach_all_gather_copy_out(
                raise RuntimeError(
                    "The previous gradient reduction must be waited on before forward"
                )
+           
+           # Backward 时 activation checkpoint replay forward 时进行参数 unshard
            # When composing with module-hook-based activation checkpointing, the
            # pre-backward hook is responsible for the unshard
            if self._training_state == TrainingState.PRE_BACKWARD:
@@ -399,10 +401,24 @@ def foreach_all_gather_copy_out(
                state_first_in_pass = self._training_state != TrainingState.FORWARD
                self._training_state = TrainingState.FORWARD
                if state_first_in_pass:
+                   # 若本 FSDPState 第一次进 forward (注意，
+                   # ``fully_shard([a, b, ...])`` 时多个 modules 共享同一个
+                   # FSDP state，但每个 module 都单独触发 pre-hook)，调用 root
+                   # pre forward 进行 _lazy_init (建 stream、共享 comm_ctx)、
+                   # 通信流计算 stream 和优化器 event 对齐、输入搬到 device 等操作。
                    args, kwargs = self._root_pre_forward(module, args, kwargs)
            args, kwargs = self._cast_forward_inputs(args, kwargs)
+           # 对每个 FSDPParamGroup 执行如下操作：(1) group.unshard() 进行 copy-in 
+           # 和参数 allgather；(2) group.wait_for_unshard() 等待 allgather event
+           # 完成、copy-out + 去 padding 获得 unsharded 参数；(3) 
+           # _register_post_backward_hook(args, kwargs) 给 forward 输入挂 
+           # RegisterPostBackwardFunction，backward 时触发 param_group.post_backward()
+           # 在 group 内部进行梯度 reduce-scatter。
            for fsdp_param_group in self._fsdp_param_groups:
                args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
+           # 若本 FSDPState 第一次进 forward，对 _states_to_forward_prefetch 
+           # 列表里的后续 states (即 FSDP unit) 按 forward 顺序 launch unshard，
+           # 实现当前 FSDP unit 计算和后续 FSDP units allgather 的 overlap。
            with _spmd_no_typecheck():
                if state_first_in_pass:
                    for fsdp_state in self._states_to_forward_prefetch:
