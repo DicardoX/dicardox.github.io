@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-13 10:53:40 +0800"
+updated: "2026-12-13 11:03:45 +0800"
 ---
 
 # 1. ZeRO1
@@ -465,6 +465,25 @@ def foreach_all_gather_copy_out(
                 self._state_ctx.iter_forward_root = None
             return self._cast_output_dtype(output)
 
+   ```
+
+3. **Pre-backward 操作**：
+
+   ```python
+   @_dynamo_disable
+    def _pre_backward(self, grad: torch.Tensor) -> torch.Tensor:
+        with _spmd_no_typecheck():
+            self._training_state = TrainingState.PRE_BACKWARD
+            self._register_root_post_backward_final_callback()
+            default_prefetch = len(self._states_to_backward_prefetch) == 0
+            for fsdp_param_group in self._fsdp_param_groups:
+                fsdp_param_group.pre_backward(default_prefetch)
+            for fsdp_state in self._states_to_backward_prefetch:
+                # Reverse so higher-indexed groups are prefetched first,
+                # matching backward execution order (reverse of forward).
+                for target_param_group in reversed(fsdp_state._fsdp_param_groups):
+                    FSDPParamGroup._prefetch_unshard(target_param_group, "backward")
+            return grad
    ```
 
 
