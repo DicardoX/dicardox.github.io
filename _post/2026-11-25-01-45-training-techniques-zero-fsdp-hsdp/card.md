@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-12 11:34:15 +0800"
+updated: "2026-12-13 10:53:40 +0800"
 ---
 
 # 1. ZeRO1
@@ -427,6 +427,43 @@ def foreach_all_gather_copy_out(
                        for target_param_group in fsdp_state._fsdp_param_groups:
                            FSDPParamGroup._prefetch_unshard(target_param_group, "forward")
                return args, kwargs
+
+   ```
+
+3. **Post-forward 操作**:
+
+   ```python
+   @_dynamo_disable
+    def _post_forward(self, module: nn.Module, input: Any, output: Any) -> Any:
+        with _spmd_no_typecheck():
+            # When composing with module-hook-based activation checkpointing, the
+            # post-backward hook is responsible for the reshard
+            if self._training_state == TrainingState.PRE_BACKWARD:
+                # Backward 时 activation checkpoint replay forward 时，直接返回；
+                # 参数不在这里 reshard 且不需要重复挂 backward hook，因为 backward 
+                # 要用它们计算梯度，再由 post-backward hook 进行 reshard。
+                return self._cast_output_dtype(output)
+            
+            # 每个参数组：(1) 按 reshard_after_forward 处理参数；(2) 把自己 append
+            # 进 comm_ctx.post_forward_order 用作 _backward_prefetch 逆序预取。
+            for fsdp_param_group in self._fsdp_param_groups:
+                output = fsdp_param_group.post_forward(module, input, output)
+            
+            # 给所有 requires_grad 的 output tensors 挂 pre-backward hook
+            output = self._register_pre_backward_hook(output)
+            # 当前 FSDP state forward 结束，回到 idle 状态等待 backward
+            self._training_state = TrainingState.IDLE
+            
+            # 仅本轮 forward 的 root 执行
+            if self._state_ctx.iter_forward_root is self:
+                # 处理组内部分 modules 没 forward 的情况
+                output = self._force_complete_incomplete_states(output)
+                # 释放为 copy-in overlap 保活的最后一个 all-gather 输出
+                # Free the last result retained for forward copy-in overlap; see
+                # [Note: Overlapping all-gather copy-in and all-gather].
+                self._comm_ctx.release_all_gather_state_for_comm_reuse()
+                self._state_ctx.iter_forward_root = None
+            return self._cast_output_dtype(output)
 
    ```
 
