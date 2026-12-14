@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-14 14:58:22 +0800"
+updated: "2026-12-14 15:25:24 +0800"
 ---
 
 # 1. ZeRO1
@@ -474,7 +474,7 @@ def foreach_all_gather_copy_out(
 
    ```
 
-3. **Pre-backward 操作**：
+4. **Pre-backward 操作**：
 
    ```python
    @_dynamo_disable
@@ -497,6 +497,51 @@ def foreach_all_gather_copy_out(
                 for target_param_group in reversed(fsdp_state._fsdp_param_groups):
                     FSDPParamGroup._prefetch_unshard(target_param_group, "backward")
             return grad
+   ```
+
+5. **Post-backward 操作**：
+
+   ```python
+   @_dynamo_disable
+    def _root_post_backward_final_callback(self) -> None:
+        logger.debug("FSDP::root_post_backward")
+        with torch.profiler.record_function("FSDP::root_post_backward_callback"):
+            manual_finalization = self._state_ctx.manual_backward_finalization_active
+            if manual_finalization is None:
+                raise AssertionError(
+                    "Expected manual backward finalization mode to be set"
+                )
+            # Reset per-iteration state. With chunked loss, each standalone
+            # per-chunk call repopulates an inner state's
+            # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
+            # but the group post-hook never empties it because not all
+            # modules run; clear both here so the next iteration starts
+            # fresh.
+            self._state_ctx.iter_forward_root = None
+            for state in self._state_ctx.all_states:
+                state._modules_to_run_forward.clear()
+                # Reverse so that the last param group (which gates the
+                # reduce-scatter wait/clear) fires first, matching the
+                # autograd backward order and preserving RS overlap for
+                # per-param-mesh modules whose inputs lack gradients.
+                for fsdp_param_group in reversed(state._fsdp_param_groups):
+                    if fsdp_param_group._training_state != TrainingState.POST_BACKWARD:
+                        if manual_finalization and fsdp_param_group.reduce_grads:
+                            fsdp_param_group._post_backward_pending = True
+                        else:
+                            # Run post-backward in case forward inputs did not require
+                            # gradient so the autograd backward did not run
+                            fsdp_param_group.post_backward()
+                    fsdp_param_group._training_state = TrainingState.IDLE
+                state._training_state = TrainingState.IDLE
+            if self._state_ctx.is_last_backward and not manual_finalization:
+                self.wait_for_gradient_reduction()
+            else:
+                # A partial grouped forward can retain the last all-gather result
+                # until backward. Release it at every non-finalized boundary so
+                # gradient accumulation does not retain the buffer.
+                self._comm_ctx.release_all_gather_state_on_current_stream()
+            self._state_ctx.post_backward_final_callback_queued = False
    ```
 
 
