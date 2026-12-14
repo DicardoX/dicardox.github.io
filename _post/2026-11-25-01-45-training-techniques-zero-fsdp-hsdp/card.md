@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-13 11:03:45 +0800"
+updated: "2026-12-14 14:58:22 +0800"
 ---
 
 # 1. ZeRO1
@@ -32,7 +32,15 @@ FSDP 通过`fully_shard(module)`来定义一个 unit：
 def fully_shard(module, *, mesh=None, reshard_after_forward=None,
                 shard_placement_fn=None, mp_policy=MixedPrecisionPolicy(),
                 offload_policy=OffloadPolicy(), ignored_params=None, dp_mesh_dims=None):
-    """将一个或一组 nn.Module 及其下所有 submodules 定义为一个 FSDP unit。
+    """将一个或一组 nn.Module 及其下所有 submodules 定义为一个 FSDP unit。root 
+    module 即最外层那次 fully_shard 包住的、整个模型前向入口的模块。FSDP2 的推荐做
+    法是逐层分片，便于通信与计算重叠 (root 从每个 layer 变为 model，因为 model 第
+    一个进 _root_pre_forward 的 _lazy_init 并设置 self._is_root = True)：
+
+    Example::
+        >>> for layer in model.layers:
+        >>>     fully_shard(layer, mp_policy=mp_policy)
+        >>> fully_shard(model, mp_policy=mp_policy)
     
     Args:
         mesh (Optional[DeviceMesh]): 一个把全局 rank 组织成 N 维数组的类，描述
@@ -64,8 +72,7 @@ def fully_shard(module, *, mesh=None, reshard_after_forward=None,
     _validate_mesh(mesh, dp_mesh_dims)
     mesh_info = _get_mesh_info(mesh, dp_mesh_dims)
     device = _get_device_from_mesh(mesh)
-    # 若 reshard_after_forward 为 None，仅 non-root modules 设置为 True；
-    # root module 即最外层那次 fully_shard 包住的、整个模型前向入口的模块。
+    # 若 reshard_after_forward 为 None，仅 non-root modules 设置为 True
     auto_reshard_after_forward = reshard_after_forward is None
     # 计算前向后 reshard 的目标 mesh
     post_forward_mesh_info = _get_post_forward_mesh_info(
@@ -328,7 +335,7 @@ def foreach_all_gather_copy_out(
            mp_policy: MixedPrecisionPolicy,
            auto_reshard_after_forward: bool,
        ) -> None:
-           # 把本 state 登记进每个 root module
+           # 把本 state 登记到本次 fully_shard 直接作用的每个 module 上
            for module in modules:
                _insert_module_state(module, self)
            self._modules = modules
@@ -474,10 +481,16 @@ def foreach_all_gather_copy_out(
     def _pre_backward(self, grad: torch.Tensor) -> torch.Tensor:
         with _spmd_no_typecheck():
             self._training_state = TrainingState.PRE_BACKWARD
+            # 注册 root 的 post-backward callback，等到当前 FSDP state 内所有
+            # modules 都执行完反向后再调用，当前 state 仅注册一次。
             self._register_root_post_backward_final_callback()
             default_prefetch = len(self._states_to_backward_prefetch) == 0
+            # 对本 state 管理的每个 param group 调用 pre_backward，进行 unshard
+            # 并立即 wait (因为参数马上就要用)。
             for fsdp_param_group in self._fsdp_param_groups:
                 fsdp_param_group.pre_backward(default_prefetch)
+            # 跨 state 显式预取 (根据预定义好的 _states_to_backward_prefetch)，
+            # 对每个目标 state 的 param groups 逆序遍历。
             for fsdp_state in self._states_to_backward_prefetch:
                 # Reverse so higher-indexed groups are prefetched first,
                 # matching backward execution order (reverse of forward).
