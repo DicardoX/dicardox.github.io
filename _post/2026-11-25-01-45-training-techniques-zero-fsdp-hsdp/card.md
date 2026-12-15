@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-14 15:25:24 +0800"
+updated: "2026-12-15 16:16:24 +0800"
 ---
 
 # 1. ZeRO1
@@ -408,11 +408,12 @@ def foreach_all_gather_copy_out(
                state_first_in_pass = self._training_state != TrainingState.FORWARD
                self._training_state = TrainingState.FORWARD
                if state_first_in_pass:
-                   # 若本 FSDPState 第一次进 forward (注意，
-                   # ``fully_shard([a, b, ...])`` 时多个 modules 共享同一个
-                   # FSDP state，但每个 module 都单独触发 pre-hook)，调用 root
-                   # pre forward 进行 _lazy_init (建 stream、共享 comm_ctx)、
-                   # 通信流计算 stream 和优化器 event 对齐、输入搬到 device 等操作。
+                   # 若本 FSDPState 是所有 states 中首个进 forward 的 state 
+                   # (注意，fully_shard([a, b, ...]) 时多个 modules 共享同一个
+                   # FSDP state，但每个 module 都单独触发 pre-hook)，自动成为 
+                   # root state 并调用 root pre forward 进行 _lazy_init：建 
+                   # stream、所有子 states 共享 state_ctx 和 comm_ctx、通信流
+                   # 计算 stream 和优化器 event 对齐、输入搬到 device 等操作。
                    args, kwargs = self._root_pre_forward(module, args, kwargs)
            args, kwargs = self._cast_forward_inputs(args, kwargs)
            # 对每个 FSDPParamGroup 执行如下操作：(1) group.unshard() 进行 copy-in 
@@ -504,6 +505,14 @@ def foreach_all_gather_copy_out(
    ```python
    @_dynamo_disable
     def _root_post_backward_final_callback(self) -> None:
+        # 该函数由 _register_root_post_backward_final_callback 经 
+        # Variable._execution_engine.queue_callback 挂载 (torch.autograd.Variable 
+        # 的 Variable._execution_engine 是 autograd 反向执行引擎的 Python 层句柄，底
+        # 层是 C++ 的 torch::autograd::Engine)，在本次 backward 的全部 node 执行完后
+        # 才调用，所有 AccumulateGrad (requires_grad=True 的 leaf node)、
+        # RegisterPostBackwardFunction.backward (pre_forward 里 unshard 完成后调
+        # 用 _register_post_backward_hook 挂到 forward 输入上) 已结束。
+        
         logger.debug("FSDP::root_post_backward")
         with torch.profiler.record_function("FSDP::root_post_backward_callback"):
             manual_finalization = self._state_ctx.manual_backward_finalization_active
@@ -518,7 +527,11 @@ def foreach_all_gather_copy_out(
             # modules run; clear both here so the next iteration starts
             # fresh.
             self._state_ctx.iter_forward_root = None
+
+            # 遍历所有 states (在 root _lazy_init 中共享 context)
             for state in self._state_ctx.all_states:
+                # 清空 _modules_to_run_forward 残留 (fully_shard([a, b, ...]) 
+                # 时记录本次前向 group 内还有哪些 modules 没跑)。
                 state._modules_to_run_forward.clear()
                 # Reverse so that the last param group (which gates the
                 # reduce-scatter wait/clear) fires first, matching the
@@ -526,6 +539,10 @@ def foreach_all_gather_copy_out(
                 # per-param-mesh modules whose inputs lack gradients.
                 for fsdp_param_group in reversed(state._fsdp_param_groups):
                     if fsdp_param_group._training_state != TrainingState.POST_BACKWARD:
+                        # 该 param group 未完成 backward，否则应该被 post_backward() 
+                        # 置为 POST_BACKWARD；不等则说明 autograd 没执行该组的 
+                        # RegisterPostBackwardFunction.backward，典型原因是前向输入 
+                        # requires_grad=False，梯度图没穿过输入端的 Function。
                         if manual_finalization and fsdp_param_group.reduce_grads:
                             fsdp_param_group._post_backward_pending = True
                         else:
