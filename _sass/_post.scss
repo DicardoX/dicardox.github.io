@@ -462,7 +462,7 @@ $post-text: #1f2328;
 
 .post-card__imagerow {
   display: flex;
-  gap: 12px;
+  gap: 24px;
   justify-content: center;
   align-items: flex-start;
   margin-bottom: 0.6em;
@@ -1068,6 +1068,29 @@ body.post-full.post-admin .post-fab {
   border: 1px solid $post-line;
   border-radius: 6px;
   background: $post-bg;
+}
+
+/* With several figures only the first row is shown; the rest expand via the
+   toggle button so the editor modal keeps its height */
+.post-figures--collapsed .post-figure:not(:first-child) {
+  display: none;
+}
+
+.post-figures__toggle {
+  align-self: flex-start;
+  margin: 2px 0 4px;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: $post-muted;
+  font-family: inherit;
+  font-size: 0.75em;
+  cursor: pointer;
+
+  &:hover {
+    color: $post-text;
+    text-decoration: underline;
+  }
 }
 
 .post-figure {

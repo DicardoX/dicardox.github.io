@@ -878,6 +878,7 @@
   var figuresEl = document.getElementById('post-figures');
   var figInput = document.getElementById('post-fig-input');
   var figUploadBtn = document.getElementById('post-fig-upload');
+  var figToggle = null;    // the "Show all figures" button, created on demand
   var tempDir = null;      // '_post/tmp_figures_<dir>' while a new card has unsaved uploads
   var tempFigures = [];    // [{ name, sha }] uploaded into tempDir this session
   var figureData = {};     // 'figures/x.png' -> dataURL, for previews before Pages rebuilds
@@ -902,7 +903,46 @@
   }
 
   function clearFiguresList() {
-    if (figuresEl) { figuresEl.innerHTML = ''; }
+    if (figuresEl) {
+      figuresEl.innerHTML = '';
+      figuresEl.classList.remove('post-figures--collapsed');
+    }
+    figToggle = null;
+  }
+
+  // Only the first figure row is visible by default once a card has several;
+  // a toggle at the bottom of the list expands/collapses the rest so the
+  // editor modal keeps its height
+  function updateFiguresCollapse() {
+    if (!figuresEl) { return; }
+    var n = figuresEl.querySelectorAll('.post-figure').length;
+    if (n <= 1) {
+      figuresEl.classList.remove('post-figures--collapsed');
+      if (figToggle) {
+        if (figToggle.parentNode) { figToggle.parentNode.removeChild(figToggle); }
+        figToggle = null;
+      }
+      return;
+    }
+    if (!figToggle) {
+      figuresEl.classList.add('post-figures--collapsed');
+      figToggle = document.createElement('button');
+      figToggle.type = 'button';
+      figToggle.className = 'post-figures__toggle';
+      figToggle.addEventListener('click', function () {
+        figuresEl.classList.toggle('post-figures--collapsed');
+        setFigToggleText();
+      });
+    }
+    figuresEl.appendChild(figToggle);
+    setFigToggleText();
+  }
+
+  function setFigToggleText() {
+    var n = figuresEl.querySelectorAll('.post-figure').length;
+    figToggle.textContent = figuresEl.classList.contains('post-figures--collapsed')
+      ? 'Show all ' + n + ' figures'
+      : 'Show first figure only';
   }
 
   var TRASH_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">'
@@ -929,6 +969,7 @@
     row.appendChild(pathEl);
     row.appendChild(del);
     figuresEl.appendChild(row);
+    updateFiguresCollapse();
   }
 
   function loadFigures() {
@@ -1066,6 +1107,7 @@
         delete figureData[rel];
         tempFigures = tempFigures.filter(function (f) { return ('figures/' + f.name) !== rel; });
         if (row.parentNode) { row.parentNode.removeChild(row); }
+        updateFiguresCollapse();
         if (previewOpen) { renderPreview(); }
         refreshHeatmap();
       })
