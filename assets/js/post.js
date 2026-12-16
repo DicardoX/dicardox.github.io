@@ -159,7 +159,7 @@
   // Render LaTeX math in the statically built card bodies
   fixMathTables(cardsEl);
   fixImageScale(cardsEl);
-  addImageCaptions(cardsEl);
+  layoutImages(cardsEl);
   typesetMath(cardsEl);
 
   // Deep link on initial load (#post-cards/<dir>): expand + scroll to the card
@@ -203,19 +203,49 @@
     });
   }
 
-  // Image captions: the alt text of ![caption](figures/x.png) is shown as a
-  // centered muted line below the image; images with an empty alt get none
-  function addImageCaptions(container) {
+  // Figure layout: the alt text of ![caption](figures/x.png) becomes a caption
+  // below the image (empty alt = no caption); consecutive images in the same
+  // block are laid out side by side in a centered row, each taking its #scale
+  // share of the row width (images without a scale share the row equally)
+  function layoutImages(container) {
     if (!container) { return; }
     Array.prototype.forEach.call(container.querySelectorAll('img'), function (img) {
+      if (!img.parentNode) { return; }
+      var fig = document.createElement('span');
+      fig.className = 'post-card__figure';
+      var w = img.style.width || '';
+      if (w) { fig.style.width = w; }
+      img.style.width = w ? '100%' : '';
+      img.style.maxWidth = '100%';
+      img.parentNode.insertBefore(fig, img);
+      fig.appendChild(img);
       var alt = (img.getAttribute('alt') || '').trim();
-      if (!alt) { return; }
-      var cap = document.createElement('span');
-      cap.className = 'post-card__caption';
-      cap.textContent = alt;
-      if (img.parentNode) {
-        img.parentNode.insertBefore(cap, img.nextSibling);
+      if (alt) {
+        var cap = document.createElement('span');
+        cap.className = 'post-card__caption';
+        cap.textContent = alt;
+        fig.appendChild(cap);
       }
+    });
+    Array.prototype.forEach.call(container.querySelectorAll('.post-card__figure'), function (fig) {
+      var parent = fig.parentNode;
+      if (!parent || (parent.classList && parent.classList.contains('post-card__imagerow'))) { return; }
+      var group = [fig];
+      var node = fig.nextSibling;
+      while (node && ((node.nodeType === 3 && !node.textContent.trim())
+          || (node.nodeType === 1 && node.classList.contains('post-card__figure')))) {
+        if (node.nodeType === 1) { group.push(node); }
+        node = node.nextSibling;
+      }
+      if (group.length < 2) { return; }
+      var row = document.createElement('span');
+      row.className = 'post-card__imagerow';
+      parent.insertBefore(row, fig);
+      group.forEach(function (f) {
+        f.style.flex = '0 1 ' + (f.style.width || '100%');
+        f.style.width = '';
+        row.appendChild(f);
+      });
     });
   }
 
@@ -815,7 +845,7 @@
       var v = bodyInput.value.trim();
       previewEl.innerHTML = v ? mdRender(v) : '<span class="post-editor__preview-empty">Nothing to preview</span>';
       fixImageScale(previewEl);
-      addImageCaptions(previewEl);
+      layoutImages(previewEl);
       rewriteFigures(previewEl, editingDir());
       typesetMath(previewEl);
     }
@@ -1390,7 +1420,7 @@
     cardsEl.insertBefore(article, cardsEl.firstChild);
     var newBodyEl = article.querySelector('.post-card__body');
     fixImageScale(newBodyEl);
-    addImageCaptions(newBodyEl);
+    layoutImages(newBodyEl);
     rewriteFigures(newBodyEl, opts.dir);
     typesetMath(newBodyEl);
     cards.push(article);
@@ -1462,7 +1492,7 @@
     if (bodyEl) {
       bodyEl.innerHTML = mdRender(opts.body);
       fixImageScale(bodyEl);
-      addImageCaptions(bodyEl);
+      layoutImages(bodyEl);
       rewriteFigures(bodyEl, opts.dir);
       typesetMath(bodyEl);
     }
