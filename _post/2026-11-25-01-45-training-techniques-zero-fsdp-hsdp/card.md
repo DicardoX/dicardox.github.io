@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-15 16:16:24 +0800"
+updated: "2026-12-16 17:05:57 +0800"
 ---
 
 # 1. ZeRO1
@@ -438,6 +438,10 @@ def foreach_all_gather_copy_out(
 
    ```
 
+   Pre-forward (`_root_pre_forward()/_lazy_init()`) 后一个 FSDPStateContext 下包括多个 FSDP states (包括一个 root state)，一个 FSDP state 管理一或多个 param groups：
+
+   ![多个 FSDP states 共享同一个 context 的示意图](figures/162032-fsdp-shared-context.svg#0.3)
+
 3. **Post-forward 操作**:
 
    ```python
@@ -520,6 +524,13 @@ def foreach_all_gather_copy_out(
                 raise AssertionError(
                     "Expected manual backward finalization mode to be set"
                 )
+            
+            # iter_forward_root 用于记录本轮 forward 中承担 iteration-level root 
+            # 职责的 FSDP state。在 chunked loss 场景下，用户可能只单独调用某个内部 
+            # module，而不是完整地执行整个模型或整个 FSDP module group。此时，某个 
+            # inner FSDP state 可能成为本轮的 iter_forward_root，但由于 grouped 
+            # forward 没有完整执行，正常的 forward 收尾路径可能无法完成。因此，在 
+            # backward 的最终 callback 中强制设置为 None。
             # Reset per-iteration state. With chunked loss, each standalone
             # per-chunk call repopulates an inner state's
             # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
@@ -533,16 +544,24 @@ def foreach_all_gather_copy_out(
                 # 清空 _modules_to_run_forward 残留 (fully_shard([a, b, ...]) 
                 # 时记录本次前向 group 内还有哪些 modules 没跑)。
                 state._modules_to_run_forward.clear()
+
+                # 同一个 FSDP state 下的多个 parameter groups 共享部分 
+                # reduce-scatter (RS) 通信状态，但只需要最后一个 group 执行 wait 
+                # (对之前 state 的 reduce-scatter 进行 stream 依赖等待) 和 clear
+                # (清除之前 state 遗留的 reduce-scatter 通信状态及相关 buffer 引用) 
+                # 操作。注意，最后一个 group 在 backward 中第一个执行，并不会销毁 
+                # reduce-scatter stream 或 process group，后续 groups 正常 RS。
                 # Reverse so that the last param group (which gates the
                 # reduce-scatter wait/clear) fires first, matching the
                 # autograd backward order and preserving RS overlap for
                 # per-param-mesh modules whose inputs lack gradients.
                 for fsdp_param_group in reversed(state._fsdp_param_groups):
                     if fsdp_param_group._training_state != TrainingState.POST_BACKWARD:
-                        # 该 param group 未完成 backward，否则应该被 post_backward() 
-                        # 置为 POST_BACKWARD；不等则说明 autograd 没执行该组的 
-                        # RegisterPostBackwardFunction.backward，典型原因是前向输入 
-                        # requires_grad=False，梯度图没穿过输入端的 Function。
+                        # 该 parameter group 尚未执行 FSDP 层面的 post-backward 
+                        # 处理 RegisterPostBackwardFunction.backward (但其 
+                        # parameter gradients 可能已经由 autograd 计算并累积完成)。
+                        # 典型原因是前向输入 requires_grad=False，梯度图没穿过输入端的 
+                        # Function (见下面的 case#1 分析)。
                         if manual_finalization and fsdp_param_group.reduce_grads:
                             fsdp_param_group._post_backward_pending = True
                         else:
@@ -561,6 +580,11 @@ def foreach_all_gather_copy_out(
             self._state_ctx.post_backward_final_callback_queued = False
    ```
 
+   **Case#1**：输入 tensor `RegisterPostBackwardFunction`和权重`AccumulateGrad`在 autograd 的执行路径，以及 root callback 兜底处理 post-backward (`weight.requires_grad == True`)：
+
+   ![情况 A：输入 requires_grad=True](figures/164838-post-backward-case1.svg#0.3) ![情况 B：输入 requires_grad=False，但 autograd 仍然会计算 weight gradient](figures/164906-post-backward-case2.svg#0.3)
+
+   如果没有 root callback 的兜底处理，这些已经计算出来的 unsharded gradients 就可能没有经过正常的 FSDP 梯度归约和资源收尾流程。
 
 ### 3.1.6. 临时参数释放 / 按策略缓存
 
