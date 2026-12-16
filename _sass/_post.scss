@@ -857,6 +857,23 @@ body.post-full.post-admin .post-fab {
   }
 }
 
+/* Title and tags sit side by side in the editor modal (stacked on mobile);
+   inputs bottom-aligned so a wrapping label does not skew the row */
+.post-fieldrow {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+
+  .post-field {
+    flex: 2;
+    min-width: 0;
+  }
+
+  .post-field:first-child {
+    flex: 3;
+  }
+}
+
 /* Editor field: textarea on the left, collapsible live preview on the right */
 .post-field--grow {
   flex: 1;
@@ -1143,6 +1160,11 @@ body.post-full.post-admin .post-fab {
 }
 
 @media (max-width: 640px) {
+  .post-fieldrow {
+    flex-direction: column;
+    gap: 0;
+  }
+
   .post-editor {
     flex-direction: column;
   }

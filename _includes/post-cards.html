@@ -247,13 +247,15 @@
   <div class="post-modal__overlay" data-close></div>
   <div class="post-modal__dialog post-modal__dialog--wide" role="dialog" aria-modal="true" aria-label="New card">
     <h3 class="post-modal__title" id="post-editor-title">New card</h3>
-    <div class="post-field">
-      <label for="post-new-title">Title</label>
-      <input id="post-new-title" type="text" placeholder="Card title">
-    </div>
-    <div class="post-field">
-      <label for="post-new-tags">Tags <span class="post-field__opt">(optional, comma separated)</span></label>
-      <input id="post-new-tags" type="text" placeholder="Training, RL">
+    <div class="post-fieldrow">
+      <div class="post-field">
+        <label for="post-new-title">Title</label>
+        <input id="post-new-title" type="text" placeholder="Card title">
+      </div>
+      <div class="post-field">
+        <label for="post-new-tags">Tags <span class="post-field__opt">(comma separated)</span></label>
+        <input id="post-new-tags" type="text" placeholder="Training, RL">
+      </div>
     </div>
     <div class="post-field post-field--grow">
       <div class="post-field__labelrow">
@@ -276,7 +278,6 @@
       <div class="post-figures" id="post-figures"></div>
       <input type="file" id="post-fig-input" accept="image/*" hidden>
     </div>
-    <p class="post-modal__hint">Saved as <code>card.md</code> (with its <code>figures/</code>) in a <code>_post/</code> subdirectory via the GitHub API; the site rebuilds in about a minute.</p>
     <p class="post-modal__error" id="post-editor-error" hidden></p>
     <div class="post-modal__actions">
       <button type="button" class="post-btn" data-close>Cancel</button>
