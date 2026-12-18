@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-18 13:36:58 +0800"
+updated: "2026-12-18 15:57:47 +0800"
 ---
 
 # 1. ZeRO1
@@ -438,7 +438,7 @@ def foreach_all_gather_copy_out(
 
    ```
 
-   Pre-forward (`_root_pre_forward()/_lazy_init()`) 后一个 FSDPStateContext 下包括多个 FSDP states (包括一个 root state)，一个 FSDP state 管理一或多个 param groups：
+   Pre-forward (`_root_pre_forward()/_lazy_init()`) 后**一个 FSDPStateContext 下包括多个 FSDP states** (包括一个 root state)，**一个 FSDP state 管理一或多个 param groups**，**通常情况下一个 FSDP state 对应一个 FSDPParamGroup** (通过`fully_shard(block)`，多个 modules 也可以共享一个 FSDPParamGroup，即`fully_shard([module_a, module_b, module_c])`)；一些情况下**一个 FSDP unit 也可以包含多个 FSDPParamGroups** (e.g., MoE 中通过 shard_placement_fn 为 attention parameters 和 expert parameters 指定不同的 device mesh / 通信组)，因为**FSDPParamGroup 本质上是通信管理单位**：
 
    ![多个 FSDP states 共享同一个 context 的示意图](figures/162032-fsdp-shared-context.svg#0.3)
 
@@ -635,7 +635,55 @@ def foreach_all_gather_copy_out(
 
 ### 3.1.6. 临时参数释放 / 按策略缓存
 
-TBD
+Reshard **按 FSDP state 粒度触发，按 param group 粒度执行** (grouped forward hooks 判断 state 的`modules_to_run`为空时才调用`FSDPState._post_forward() --> FSDPParamGroup.post_forward() --> FSDPParamGroup.reshard()`)，再到每个 FSDPParam 的实现 (`for fsdp_param in self.fsdp_params: fsdp_param.to_sharded()`)。
+
+```python
+# torch/distributed/fsdp/_fully_shard/_fsdp_param_group.py
+
+class FSDPParamGroup:
+    """This class represents a parameter group to communicate together."""
+    ...
+    @_disable_functorch_if_active
+    def reshard(self):
+        if self._training_state == TrainingState.FORWARD:
+            if not self._reshard_after_forward:
+                # 保留完整参数，实现缓存
+                return
+            if self._use_post_forward_mesh:
+                # 部分 reshard，缓存新的参数分片：逐 param 调用 
+                # FSDPParam.to_sharded_post_forward()，计算新的分片大小，从完整参数
+                # 中截取并复制分片 (.clone() 分配独立 storage)，将复制出的数据调整为正
+                # 确的 shape 和 stride，封装成 DTensor 和 nn.Parameter，然后替换 
+                # module 的临时参数分片 (self._setattr_on_modules() 替换 
+                # nn.Module._parameters 字典中原有参数对应的对象引用)，释放完整参数相 
+                # 关的 storage (见下面的 case#1 分析)。
+                self._to_sharded_post_forward()
+                self._reshard_after_forward_event = self.device_handle.Event()
+                if self._reshard_after_forward_event is not None:
+                    self._reshard_after_forward_event.record()
+                return
+
+        # 恢复原始分片状态，释放完整参数：逐 param 调用 FSDPParam.to_sharded()，其中
+        # free_unsharded_param() 内对 self.all_gather_outputs (forward 用的
+        # _unsharded_param 通常直接共享 all_gather_outputs[0] 的 storage) 和
+        # self._unsharded_inner_tensors (自定义 Tensor Subclass 构造 
+        # _unsharded_param 时需要管理的内部 tensors，例如 FP8 数据和 scale) 进行逐
+        # tensor free_storage(tensor)，底层 tensor.untyped_storage().resize_(0)
+        # 释放完整参数占用的 storage，而不是销毁整个 Tensor 对象。后续 unshard 时可以
+        # 重新分配 storage。注意，_unsharded_param 的 storage 是独立于各 rank FP32 
+        # 主权重分片的 storage 的，其释放不会影响该 rank FP32 主权重的 storage。
+        self._to_sharded()
+```
+
+   **Case#1**：partial reshard，缓存新的参数分片的一个例子：8 个 ranks，reshard_after_forward=4，假设原始参数被划分为 W0-W7 八个分片。
+
+   ![Partial reshard 为新的参数分片的示意图](figures/152246-reshard.svg#0.3)
+
+   Backward 时只需要在各自的 4-rank group 内执行 all-gather。假设 mesh 按 rank 顺序排列且均匀分片。在`FSDPParamGroup.pre_backward()`中调用`unshard()`时：(1) **根据`SHARDED_POST_FORWARD`状态选择较小的 post-forward mesh** (上述例子中即 4-rank group)；(2) 使用 _sharded_post_forward_param_data 作为 allgather 输入；(3) allgather 恢复完整参数 _unsharded_param；(4) 释放临时 post-forward 分片；(5) backward 计算。
+
+   **本质上是一种以额外显存换取更低 backward 通信开销的参数缓存策略**，一般的使用场景是**在 backward 时避免跨节点 allgather**；代价是**每个 FSDP state 的临时分片会不断累积**，直到执行 backward unshard 后才释放，因此仅在有空余显存时才使用：
+
+   ![Partial reshard 在 backward 时避免跨节点 allgather](figures/153133-partial-reshard-save-com.svg#0.3)
 
 # References
 
