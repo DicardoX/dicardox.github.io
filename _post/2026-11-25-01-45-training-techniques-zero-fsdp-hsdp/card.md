@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-18 15:57:47 +0800"
+updated: "2026-12-18 16:01:28 +0800"
 ---
 
 # 1. ZeRO1
@@ -12,7 +12,7 @@ updated: "2026-12-18 15:57:47 +0800"
 
 **核心思路**：在 ZeRO1 的基础上，**梯度也在 ranks 间切分保存**。**梯度同步时跨 ranks reduce-scatter**，每个 rank 获得本地所需的梯度。如图所示，共 N-1 步 ring 通信：第 0 步，rank i 将 shard i+1 (rank i+1 最终需要的) send 给 rank i-1，从 rank i+1 recv shard i+2 并累加；第 1 步，rank i 将累加后的 shard i+2 send 给 rank i-1，从 rank i+1 recv shard i+3 并累加；以此类推。Optimizer step 和 ZeRO1 一致。![梯度 reduce-scatter 逐 step 示意图](figures/150202-reduce-scatter.png#0.3)
 
-# 3. ZeRO3/FSDP
+# 3. ZeRO3/FSDP (Fully Sharded Data Parallel)
 
 **核心思路**：在 ZeRO2 的基础上，**将参与前反向计算的模型参数也分片保存**。在 layer i 前向或反向时，**跨 ranks allgather 使各 rank 获得 layer i 的完整参数**，计算各 rank 的 micro-batch，**再释放临时参数或按策略缓存** (e.g., Megatron 的 `reshard_after_forward=M` 表示每个 rank 持有 1/M 份参数)。
 
@@ -438,7 +438,7 @@ def foreach_all_gather_copy_out(
 
    ```
 
-   Pre-forward (`_root_pre_forward()/_lazy_init()`) 后**一个 FSDPStateContext 下包括多个 FSDP states** (包括一个 root state)，**一个 FSDP state 管理一或多个 param groups**，**通常情况下一个 FSDP state 对应一个 FSDPParamGroup** (通过`fully_shard(block)`，多个 modules 也可以共享一个 FSDPParamGroup，即`fully_shard([module_a, module_b, module_c])`)；一些情况下**一个 FSDP unit 也可以包含多个 FSDPParamGroups** (e.g., MoE 中通过 shard_placement_fn 为 attention parameters 和 expert parameters 指定不同的 device mesh / 通信组)，因为**FSDPParamGroup 本质上是通信管理单位**：
+   Pre-forward (`_root_pre_forward()/_lazy_init()`) 后**一个 FSDPStateContext 下包括多个 FSDP states** (包括一个 root state)，**一个 FSDP state 管理一或多个 param groups**，**通常情况下一个 FSDP state 对应一个 FSDPParamGroup** (通过`fully_shard(block)`，多个 modules 也可以共享一个 FSDPParamGroup，即`fully_shard([module_a, module_b, module_c])`)；一些情况下**一个 FSDP unit 也可以包含多个 FSDPParamGroups** (e.g., MoE 中通过 shard_placement_fn 为 attention parameters 和 expert parameters 指定不同的 device mesh / 通信组)，因为 **FSDPParamGroup 本质上是通信管理单位**：
 
    ![多个 FSDP states 共享同一个 context 的示意图](figures/162032-fsdp-shared-context.svg#0.3)
 
@@ -684,6 +684,8 @@ class FSDPParamGroup:
    **本质上是一种以额外显存换取更低 backward 通信开销的参数缓存策略**，一般的使用场景是**在 backward 时避免跨节点 allgather**；代价是**每个 FSDP state 的临时分片会不断累积**，直到执行 backward unshard 后才释放，因此仅在有空余显存时才使用：
 
    ![Partial reshard 在 backward 时避免跨节点 allgather](figures/153133-partial-reshard-save-com.svg#0.3)
+
+# 4. HSDP (Hybrid Sharded Data Parallel)
 
 # References
 
