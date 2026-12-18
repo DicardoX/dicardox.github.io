@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-18 16:01:28 +0800"
+updated: "2026-12-18 17:16:18 +0800"
 ---
 
 # 1. ZeRO1
@@ -686,6 +686,12 @@ class FSDPParamGroup:
    ![Partial reshard 在 backward 时避免跨节点 allgather](figures/153133-partial-reshard-save-com.svg#0.3)
 
 # 4. HSDP (Hybrid Sharded Data Parallel)
+
+**核心思路**：将 Data Parallel 划分为两个维度，参数 all-gather 等大通信量的通信限制在高互联带宽的节点内，节点间仅梯度 allreduce：
+ - **Shard dimension**：通常在节点内，走 FSDP 对参数、梯度、优化器状态进行分片，前向参数 all-gather，反向梯度 reduce-scatter。
+ - **Replicate dimension**：通常在节点间，走 DDP 对参数、主权重、优化器状态进行复制，反向梯度 all-reduce 后更新。
+
+![HSDP 示意图 (2 nodes，每 node 4 GPUs，每 node 持有完整参数，同列 ranks 参数分片相同)](figures/171228-hsdp.svg#0.3)
 
 # References
 
