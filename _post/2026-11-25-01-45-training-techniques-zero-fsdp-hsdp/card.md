@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-18 19:31:38 +0800"
+updated: "2026-12-18 20:06:03 +0800"
 ---
 
 # 1. ZeRO1
@@ -741,6 +741,84 @@ elif mesh.ndim == 2:
 | `replicate_process_group` | 梯度 AR 使用的通信组 | 
 
 ### 4.2.2. 参数生命周期
+
+HSDP 基本**复用 FSDP 的参数生命周期，核心差异在`post_backward()`的梯度规约**：
+
+ - **Pre-forward**：**节点内 allgather** 获得 unsharded 参数；
+ - **Forward：使用** unsharded 参数进行前向计算；
+ - **Post-forward**：按`reshard_after_forward`策略释放或缓存临时参数；
+ - **Pre-backward**：必要时再次执行**节点内 allgather**；
+ - **Backward**：autograd 计算 unsharded gradients；
+ - (核心差异) **Post-backward**：参数 reshard，**梯度节点内 RS + 节点间 AR**；
+ - **Optimizer step**：更新本地 FP32 主权重分片。
+
+### 4.2.3. 两阶段梯度规约
+
+在`FSDPParamGroup.post_backward()`中调用`foreach_reduce()`，同时传入 reduce-scatter group 和 all-reduce group (因为`HSDPMeshInfo`继承自`DDPMeshInfo`而额外获得)：
+
+```python
+foreach_reduce(
+    ...,
+    reduce_scatter_group=...,
+    all_reduce_group=all_reduce_pg,
+    all_reduce_stream=self.comm_ctx.all_reduce_stream,
+    all_reduce_grads=self.all_reduce_grads,
+    partial_reduce_output=self._partial_reduce_output,
+    ...
+)
+```
+
+`foreach_reduce()`的核心通信逻辑如下：
+
+```python
+# Phase 1: 节点内 reduce-scatter
+reduce_scatter(
+    reduce_output,
+    reduce_scatter_input,
+    group=reduce_scatter_group,
+)
+
+# Phase 2: 节点间 all-reduce
+if all_reduce_group is not None:
+    all_reduce_stream.wait_stream(reduce_scatter_stream)
+
+    with device_handle.stream(all_reduce_stream):
+        dist.all_reduce(
+            reduce_output,
+            group=all_reduce_group,
+            op=all_reduce_op,
+        )
+```
+
+注意，all-reduce 的输入就是 reduce-scatter 的输出`reduce_output`，因此**跨节点传输的是已经分片的梯度，而不是完整梯度**。如下例所示，节点内梯度 reduce-scatter 发生在两个 reduce-scatter group 内 (e.g., rank `[0, 1, 2, 3]`)，节点间 all-reduce 发生在四个 all-reduce group 内 (e.g., rank `[0, 4]`)：
+
+![HSDP 两阶段梯度规约示意图](figures/194903-hsdp-reduce.svg#0.3)
+
+### 4.2.4. 通信-计算 Overlap
+
+HSDP 在 FSDP 的通信 streams 基础上，额外使用 all_reduce_stream，核心机制包括：
+
+ - `all_reduce_stream.wait_stream(reduce_scatter_stream)`：保证同一 parameter group 的 AR 在 RS 之后执行；
+ - `RS/AR event`：记录通信完成位置；
+ - `ReduceScatterState`、`AllReduceState`等相关状态：管理异步通信资源和 buffer 生命周期。
+ - `finalize_backward()`、`wait_for_gradient_reduction()`：建立必要的完成依赖并完成通信收尾。
+
+![HSDP 通信-计算 stream overlap 示意图](figures/195533-hsdp-comm.svg#0.3)
+
+### 4.2.5. HSDP 特有的梯度累积优化
+
+HSDP 支持**只执行节点内 RS，暂时关闭跨节点 AR** (`model.set_requires_all_reduce(False)`)：
+
+对应`_fsdp_collectives.py`中的逻辑可概括为：
+
+```python
+if not all_reduce_grads:
+    # 累积尚未执行 AR 的 RS 输出
+    ...
+    return ...
+```
+
+中间梯度分片累加到`FSDPParamGroup._partial_reduce_output`，**最后一次 microbatch backward 前恢复 AR**`model.set_requires_all_reduce(True)`执行跨节点 all-reduce。注意，autograd 在 backward 时，使用的是 allgather 后的完整参数，因此**计算出的参数梯度也是完整的**；在**只进行 reduce-scatter 时会将完整梯度转换为梯度分片** (对应每个 rank 的那部分)。
 
 
 
