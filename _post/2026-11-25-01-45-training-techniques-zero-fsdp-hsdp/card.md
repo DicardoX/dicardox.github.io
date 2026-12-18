@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-18 17:16:18 +0800"
+updated: "2026-12-18 19:31:38 +0800"
 ---
 
 # 1. ZeRO1
@@ -692,6 +692,57 @@ class FSDPParamGroup:
  - **Replicate dimension**：通常在节点间，走 DDP 对参数、主权重、优化器状态进行复制，反向梯度 all-reduce 后更新。
 
 ![HSDP 示意图 (2 nodes，每 node 4 GPUs，每 node 持有完整参数，同列 ranks 参数分片相同)](figures/171228-hsdp.svg#0.3)
+
+## 4.1. HSDP 的使用方法
+
+FSDP 通过二维 DeviceMesh 启用 HSDP：
+
+```python
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+
+# 默认二维 mesh 的 DTensor placement 为：(Replicate(), Shard(0))
+mesh = init_device_mesh(
+    "cuda",
+    (2, 4),
+    mesh_dim_names=("replicate", "shard"),
+)
+
+for block in model.layers:
+    fully_shard(block, mesh=mesh)
+
+fully_shard(model, mesh=mesh)
+```
+
+## 4.2. HSDP 的相关实现
+
+### 4.2.1. Mesh 初始化
+
+`_fsdp_init.py`根据 mesh 的维度选择对应的数据并行配置：
+
+```python
+if mesh.ndim == 1:
+    return FSDPMeshInfo(mesh, shard_mesh_dim=0)
+elif mesh.ndim == 2:
+    return HSDPMeshInfo(
+        mesh, shard_mesh_dim=1, replicate_mesh_dim=0
+    )
+```
+
+`_fsdp_common.py`定义 HSDP 的 mesh 配置类`HSDPMeshInfo` (用来扩展`FSDPParamGroup`的通信行为)，同时继承 FSDP 和 DDP 的 mesh 配置类 (`class HSDPMeshInfo(FSDPMeshInfo, DDPMeshInfo):`)，因此同时具有 FSDP 和 DDP 的通信组信息：
+
+| 成员 | 作用 | 
+| :--- | :---: |
+| `shard_mesh_size` | 分片组大小 |
+| `shard_mesh_rank` | 当前 rank 在分片组中的编号 | 
+| `shard_process_group` | 参数 AG、梯度 RS 使用的通信组（默认） | 
+| `replicate_mesh_size` | 	复制组大小 | 
+| `replicate_mesh_rank` | 当前 rank 在复制组中的编号 | 
+| `replicate_process_group` | 梯度 AR 使用的通信组 | 
+
+### 4.2.2. 参数生命周期
+
+
 
 # References
 
