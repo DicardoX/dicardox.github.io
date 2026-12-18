@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: ZeRO / FSDP / HSDP"
 tags: ["Training", "CatchUp", "FSDP"]
-updated: "2026-12-16 17:05:57 +0800"
+updated: "2026-12-18 13:36:58 +0800"
 ---
 
 # 1. ZeRO1
@@ -563,16 +563,44 @@ def foreach_all_gather_copy_out(
                         # 典型原因是前向输入 requires_grad=False，梯度图没穿过输入端的 
                         # Function (见下面的 case#1 分析)。
                         if manual_finalization and fsdp_param_group.reduce_grads:
+                            # 当前 parameter group 还有待处理的 post-backward 工作，
+                            # 需要在后续的 manual finalization 流程中完成。
                             fsdp_param_group._post_backward_pending = True
                         else:
+                            # 立即补跑 post_backward，涉及以下工作：(1) 设置 
+                            # TrainingState.POST_BACKWARD；(2) 根据 reduce_grads 
+                            # 决定是否执行 gradient reduce；(3) 收集 unsharded 
+                            # parameters 的 gradients 并清理原引用 
+                            # (fsdp_param.unsharded_param.grad)；(4) 根据配置进行 
+                            # parameter reshard；(5) 发起 gradient reduce-scatter，
+                            # 并将通信 buffer 等保存为 ReduceScatterState (见下面的 
+                            # case#2 分析) 管理梯度通信相关的 stream、event 和 
+                            # tensor 生命周期。
+                            # 为什么 reduce_grads=False 时也要调用 post_backward()？
+                            # 在梯度累积场景中，可能暂时关闭 gradient synchronization，
+                            # 此时虽然不需要立即进行 reduce-scatter，但仍可能需要执行 
+                            # parameter reshard、保存或累积梯度，以及相关状态管理。
                             # Run post-backward in case forward inputs did not require
                             # gradient so the autograd backward did not run
                             fsdp_param_group.post_backward()
+                    # 该 param group 不再处于本轮 forward/backward 的活动训练状态中
                     fsdp_param_group._training_state = TrainingState.IDLE
+                # 共享 context 中的所有 states 和 parameter groups 都完成了本轮 
+                # backward 的逻辑状态重置。
                 state._training_state = TrainingState.IDLE
             if self._state_ctx.is_last_backward and not manual_finalization:
+                # 若最后一次 backward 且由 FSDP 自动执行最终收尾，等待梯度归约并完成收 
+                # 尾。这个函数及其内部调用链主要负责等待相关梯度通信、完成 param group
+                # 的 finalization，并清理 iteration-level 通信状态。
                 self.wait_for_gradient_reduction()
             else:
+                # 非最终 backward 的资源清理：partial grouped forward 可能导致最后
+                # 一次 all-gather 的结果一直被保留到 backward 阶段，例如  
+                # fully_shard([a, b, c])，假设 chunked loss 中只 forward 
+                # a 就 loss.backward()，就不会触发 group-level post-forward；与此
+                # 同时，如果没有后续 all-gather 触发旧通信状态的回收，comm_ctx 就可能
+                # 一直持有最后一次 all-gather output buffer 的引用。此时本次 
+                # autograd GraphTask 已经执行结束，可以对这些残留状态进行兜底处理。
                 # A partial grouped forward can retain the last all-gather result
                 # until backward. Release it at every non-finalized boundary so
                 # gradient accumulation does not retain the buffer.
@@ -585,6 +613,25 @@ def foreach_all_gather_copy_out(
    ![情况 A：输入 requires_grad=True](figures/164838-post-backward-case1.svg#0.3) ![情况 B：输入 requires_grad=False，但 autograd 仍然会计算 weight gradient](figures/164906-post-backward-case2.svg#0.3)
 
    如果没有 root callback 的兜底处理，这些已经计算出来的 unsharded gradients 就可能没有经过正常的 FSDP 梯度归约和资源收尾流程。
+
+   **Case#2**：在 param group `post_backward()`调用`foreach_reduce()`进行梯度 gradient reduce-scatter 后，需要将通信 buffer 等保存为`ReduceScatterState`，其中`reduce_buffers`**用于管理异步 reduce-scatter 通信相关 tensor 的生命周期**，而不是作为 FP32 main weights 的持久梯度累积 buffer。
+
+   ```python
+   self.comm_ctx.reduce_scatter_states.append(
+       ReduceScatterState(
+           reduce_buffers,                         # 持有需要延长生命周期的通信 buffer
+           reduce_scatter_event,                   # 相关 RS 操作的完成位置
+           self.device_handle.current_stream(),    # 提交归约时的当前 stream
+           self,                                   # 所属的 FSDPParamGroup
+       )
+   )
+   ```
+
+   **需要保留的原因是，reduce-scatter 是异步提交到 CUDA stream 上执行的**。假设`foreach_reduce()`内部创建了通信 buffer，当`foreach_reduce()`返回时，GPU 上的 reduce-scatter 可能仍在执行，仍然需要访问这些 buffer：
+
+   ![异步 reduce-scatter 通信相关 tensor 的生命周期管理](figures/130743-async-rs.svg#0.3)
+
+   因此，FSDP 显式保存这些 buffer，直到后续建立必要的 stream 同步依赖，再清除相关引用。**后续的 RS wait/clear 逻辑负责协调这些资源的安全释放** (param group `post_backward()`内进行 wait/clear)。
 
 ### 3.1.6. 临时参数释放 / 按策略缓存
 
