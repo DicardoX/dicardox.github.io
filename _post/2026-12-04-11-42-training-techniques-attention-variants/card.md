@@ -1,7 +1,516 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-04 11:42:56 +0800"
+updated: "2026-12-21 13:56:24 +0800"
 ---
 
-TBD
+# 1. MHA (Multi-Head Attention) · 2017.06
+
+**核心思路**　每个 head 独立计算一次 attention。先用 query 和各位置的 key 打分，再对分数做 softmax，用得到的权重对 value 加权求和。
+
+设输入 $X\in\mathbb R^{T\times D}$ 包含 $T$ 个 token，每个 token 的 hidden size 为 $D$。一层有 $H$ 个 heads。第 $h$ 个 head 用三组投影矩阵得到 $Q_h=XW_h^Q$、$K_h=XW_h^K$ 和 $V_h=XW_h^V$。每个 query 和 key 的维度为 $d_k$，每个 value 的维度为 $d_v$。
+
+第 $h$ 个 head 的注意力权重记为 $P_h$，输出记为 $O_h$。拼接各头输出后，乘输出投影矩阵 $W^O$ 得到整层输出 $Y$。
+
+$$
+P_h=\operatorname{softmax}\left(\frac{Q_hK_h^\top}{\sqrt{d_k}}+M\right),\qquad
+O_h=P_hV_h,\qquad Y=\operatorname{Concat}(O_0,\ldots,O_{H-1})W^O.
+$$
+
+因果掩码 $M$ 的行号 $t$ 是 query 的位置，列号 $s$ 是 key 的位置，均从 0 开始。$M_{t,s}$ 在 $s\le t$ 时为 0，否则为 $-\infty$。为什么除以 $\sqrt{d_k}$？若 Q/K 分量独立、均值为 0、方差为 1，则点积方差约为 $d_k$。缩放可以避免仅因 head 维度变大就使 softmax 过度集中。
+
+![图 1. 以位置 4 为例推导 causal mask 和 softmax 权重](figures/134854-mha.png#0.5)
+
+图 1 中，位置 4 的可见分数取指数后为 $(1,2,4,1,2)$，分母为 10。位置 5 被 mask 掉，权重为 0。下一步计算位置 5 时，前 5 个位置的 K/V 均可复用，前 5 个 Q 则再也用不到，这就是推理时只保存 KV cache 的原因。
+
+## 1.1. 前向与增量推理
+
+先只看**一个 token 的一个 head**。位置 $t$ 能看到从 0 到 $t$ 的 $L=t+1$ 个位置。`keys` 和 `values` 的第 $s$ 行分别存储位置 $s$ 的 key 和 value。下文用 `@` 表示矩阵乘法或点积。
+
+```python
+import numpy as np
+
+def softmax(scores):
+    # 这里只处理一行分数。减去最大值，避免 exp 溢出。
+    scores = np.asarray(scores, dtype=np.float32)
+    weights = np.exp(scores - scores.max())
+    return weights / weights.sum()
+
+def attend_one_head(query, keys, values):
+    # query: [dk]    keys: [L, dk]    values: [L, dv]
+    dk = len(query)
+    scores = keys @ query / np.sqrt(dk)   # [L]，每个位置一个分数
+    weights = softmax(scores)              # [L]，所有权重之和为 1
+    output = weights @ values              # [dv]，沿位置维加权求和
+    return output
+```
+
+对应图 1，传入前 5 行 K/V。`weights` 为 `[0.1, 0.2, 0.4, 0.1, 0.2]`，最后一行乘法等价于 `0.1 * values[0] + ... + 0.2 * values[4]`。
+
+**Decode** 每步先把当前 token 的 K/V 写入缓存，再让第 `h` 个 query 访问第 `h` 份缓存。下面省略 batch 维，按 `[位置, head, 特征]` 存储 K/V。返回各个 head 的结果，后续的拼接和输出投影略去。
+
+```python
+def mha_step(q, k, v, key_cache, value_cache, t):
+    # q, k: [H, dk]    v: [H, dv]，均来自当前 token
+    key_cache[t] = k
+    value_cache[t] = v
+
+    outputs = []
+    for h in range(len(q)):
+        keys = key_cache[:t + 1, h]        # head h 从位置 0 到 t 的 key
+        values = value_cache[:t + 1, h]
+        outputs.append(attend_one_head(q[h], keys, values))
+    return np.stack(outputs)               # [H, dv]
+```
+
+**Prefill** 一次获得整段 Q/K/V。下面逐行计算便于看清 causal mask 的含义。第 `t` 行只传入前 `t + 1` 个位置，等价于把未来位置的分数设为 $-\infty$。实际 GPU kernel 会并行处理多行。
+
+```python
+def mha_prefill(Q, K, V):
+    # Q, K: [T, H, dk]    V: [T, H, dv]
+    T, H, dk = Q.shape
+    rows = []
+    for t in range(T):
+        heads = []
+        for h in range(H):
+            out = attend_one_head(Q[t, h], K[:t + 1, h], V[:t + 1, h])
+            heads.append(out)
+        rows.append(np.stack(heads))
+    return np.stack(rows)                  # [T, H, dv]
+```
+
+若使用 RoPE，写入缓存的是按绝对位置旋转后的 key。若已有 $P$ 个 token 的前缀，一次追加多个 query，新块第 $i$ 行允许访问 $s\le P+i$ 的位置。直接从左上角套三角掩码会漏掉前缀。
+
+## 1.2. 性能分析
+
+按一次乘加计 2 FLOPs，每个 head 对一对 (query, key) 需要约 $2d_k$ FLOPs 打分和 $2d_v$ FLOPs 累加 value。长度为 $T$ 的因果序列共有 $N=1+2+\cdots+T=T(T+1)/2$ 个有效位置对。设每个缓存元素占 $b$ bytes。
+
+- **训练 / prefill** 为 $2HN(d_k+d_v)$ FLOPs。显式保存全量分数或概率矩阵 各需 $HT^2$ 个元素。若 $d_k=d_v=d$，四个线性投影另需约 $8TDHd$ FLOPs，短序列时这部分不能忽略。
+- **Decode** 每步为 $2HL(d_k+d_v)$ FLOPs，KV cache 为 $bLH(d_k+d_v)$ bytes。BF16 下，仅相对 KV 读取的算术强度为 $2/b=1$ FLOP/byte。长上下文、小 batch 时，应优先检查显存带宽利用率。
+
+**为什么 FlashAttention 能省训练显存，decode 仍要读完整 KV？** 对固定的一行 query，分块遍历 K/V。设已处理部分的最大分数、指数和、未归一化输出分别是 $m,\ell,u$，新块的分数为 $s$、对应 value 为 $V_B$。把旧结果和新块统一到同一个最大值下即可合并：
+
+$$
+m'=\max(m,\max s),\quad a=e^{m-m'},\quad
+\ell'=a\ell+\sum_j e^{s_j-m'},\quad
+u'=a u+\sum_j e^{s_j-m'}V_{B,j}.
+$$
+
+从 $(-\infty,0,0)$ 开始，跳过全被 mask 的块，最后输出 $u/\ell$。反向可利用保存的 log-sum-exp 和 Q/K 分块重算概率。这样不必把 $T\times T$ 的概率矩阵写回 HBM，但所有有效位置依然参与计算。FlashAttention（2022.05）优化了计算和访存方式，保留了原有的注意力分布。
+
+# 2. MQA (Multi-Query Attention) · 2019.11
+
+**核心思路**　保留 $H$ 个不同的 query heads，让它们共享同一份 K/V。每个新 token 只需写入一对 key 和 value。每个 head 仍然用自己的 query 打分，因此可以关注不同的位置。
+
+![图 2. 四个 query heads 读取同一份 KV 缓存，对三个位置分别计算权重](figures/134957-mqa.png#0.5)
+
+以图 2 为例，Q0 和 Q1 读取的三个 value 完全相同。Q0 给第一个位置的权重为 0.7，Q1 给第二个位置的权重为 0.6，得到的加权和通常不同。
+
+## 2.1. 共享 K/V 的实现
+
+设当前可见长度为 $L$，每头的 query 和 key 维度为 $d_k$，value 维度为 $d_v$。把当前 token 写入缓存后，直接将同一组 `keys` 和 `values` 交给第 1 节的单头函数。
+
+```python
+def mqa_step(q, keys, values):
+    # q: [H, dk]    keys: [L, dk]    values: [L, dv]
+    outputs = []
+    for query in q:
+        # 只有 query 随 head 变化
+        outputs.append(attend_one_head(query, keys, values))
+    return np.stack(outputs)               # [H, dv]
+```
+
+## 2.2. 性能分析
+
+设每个缓存元素占 $b$ bytes。KV cache 从 MHA 的 $bLH(d_k+d_v)$ 降为 $bL(d_k+d_v)$。K/V 投影的计算量同样降为原来的 $1/H$。但每个 head 仍需访问全部 $L$ 个位置，单步打分和加权求和仍需约 $2HL(d_k+d_v)$ FLOPs。只有在多个 heads 复用读入的 K/V 时，缓存缩减才能充分转化为带宽收益。
+
+## 3. SWA (Sliding Window Attention) · 2020.04
+
+**核心思路**　窗口大小 $W$ 表示每个 query 最多能访问多少个 token，含自身。对位置 $t$ 的 query，只有落在 $\max(0,t-W+1)\le s\le t$ 内的 key 位置 $s$ 可见。窗口随 query 的位置移动，无需额外打分来选择位置。
+
+2019 年的 [Sparse Transformer](https://arxiv.org/abs/1904.10509) 已在部分 head 中使用局部因果窗口。这里按 [Longformer](https://arxiv.org/abs/2004.05150) 明确使用 Sliding Window Attention 这一名称的时间排序。下图展示的是自回归解码中的单向窗口，Mistral 7B 后来也使用了这种机制。
+
+![图 3. 保留四个位置的环形 KV cache，逻辑位置与物理槽位分离](figures/135037-swa.png#0.5)
+
+## 3.1. 环形 KV cache
+
+以共享 K/V 的 MQA 为例，用长度为 $W$ 的数组保存 K/V。逻辑位置 $\text{pos}$ 对应的物理槽位为 $\text{pos}\bmod W$。先覆盖刚离开窗口的位置，再按从旧到新的顺序读取。最后调用第 2 节的 `mqa_step`。
+
+```python
+def swa_step(q, k, v, key_cache, value_cache, t):
+    # key_cache: [W, dk]    value_cache: [W, dv]
+    W = len(key_cache)
+    write_slot = t % W
+    key_cache[write_slot] = k
+    value_cache[write_slot] = v
+
+    first = max(0, t - W + 1)              # 窗口中最早的位置
+    slots = []
+    for pos in range(first, t + 1):         # 包含当前位置 t
+        slots.append(pos % W)
+
+    keys = key_cache[slots]
+    values = value_cache[slots]
+    return mqa_step(q, keys, values)
+```
+
+图 3 中 $t=6$ 时，逻辑位置 $[3,4,5,6]$ 对应物理槽位 $[3,0,1,2]$。若使用 RoPE，位置编码必须使用逻辑位置。实际 kernel 可分两段读取环形缓冲区，避免额外拷贝。
+
+## 3.2. 性能分析
+
+设前缀长为 $L=t+1$，key 和 value 的维度分别为 $d_k,d_v$，每个元素占 $b$ bytes。上例只有一份 K/V，有效缓存占 $b\min(L,W)(d_k+d_v)$ bytes。若有 $G$ 个 KV heads，容量再乘 $G$。预分配的环形缓冲区按 $W$ 个位置分配。
+
+对长度为 $T$ 的训练或 prefill 序列，若 kernel 能跳过窗口外的块，每头只处理 $\sum_{i=1}^{T}\min(i,W)$ 个位置对。decode 每步每头最多处理 $W$ 个位置。连续叠加 $n$ 层局部 attention，理论感受野可达 $1+n(W-1)$ 个位置，但远处信息必须经过中间层传递，单层无法直接找回窗口以外的 token。
+
+# 4. GQA (Grouped-Query Attention) · 2023.05
+
+**核心思路**　GQA 在 MHA 每头独立和 MQA 全部共享之间做折中。保留 $H$ 个 Q heads，把 KV heads 减到 $G$ 个。假设 $H$ 能被 $G$ 整除，每组 $R=H/G$ 个连续的 Q heads 共享一份 K/V。从 0 开始编号，第 $h$ 个 Q head 使用第 $\lfloor h/R\rfloor$ 个 KV head。$G=H$ 时为 MHA，$G=1$ 时为 MQA。
+
+![图 4. 固定四个 query heads，比较四份、两份和一份 KV 的映射](figures/135158-sharing.png#0.5)
+
+以图 4 中间为例，Q0 和 Q1 都访问 KV0，但各自的 query 不同，因而各自有一行 softmax 权重。**共享的是 K/V，保留的是每个 Q head 独立的注意力分布。**
+
+## 4.1. 按组计算
+
+当前 token 的 K/V 已写入缓存。$L$ 是含当前 token 的可见长度，$d_k$ 是每头 Q/K 维度，$d_v$ 是每头 V 维度。沿用第 1 节的 `attend_one_head`，只改一处下标。
+
+```python
+def gqa_step(q, keys, values):
+    # q: [H, dk]    keys: [L, G, dk]    values: [L, G, dv]
+    H = len(q)
+    G = keys.shape[1]
+    assert H % G == 0
+    group_size = H // G
+
+    outputs = []
+    for h in range(H):
+        g = h // group_size                # 例如 4 个 Q 头映射到 [0, 0, 1, 1]
+        out = attend_one_head(q[h], keys[:, g], values[:, g])
+        outputs.append(out)
+    return np.stack(outputs)               # [H, dv]
+```
+
+以图 4 中的 Q1 为例，`h = 1`，`group_size = 2`，所以 `g = 0`。它用自己的 `q[1]` 和第 0 组 K/V 计算，和 Q0 的区别只在 query。
+
+直接将 K/V 沿 head 维 `repeat_interleave(R)` 再调用 MHA，数值上等价。若中间张量真的展开到 $H$ 份，临时显存和读写流量都会增加。上面的写法保留 $G$ 份 K/V，实际 kernel 还需要让同组 query 复用加载到片上的同一个 KV tile。
+
+## 4.2. 性能分析
+
+设输入序列长度为 $T$，hidden size 为 $D$，每个缓存元素占 $b$ bytes。
+
+- **KV cache** 降至 $bLG(d_k+d_v)$ bytes，为 MHA 的 $G/H$。例如 $H=32,G=8$ 时，每个 token 追加的 KV 变为原来的 $1/4$。
+- **计算量**中，K/V 投影从 $2TDH(d_k+d_v)$ 降到 $2TDG(d_k+d_v)$。Q/O 投影及 $QK^\top,PV$ 的计算量保持不变，仍有 $H$ 个 query heads 对全部位置打分。
+- **Decode** 理想算术强度提高到 $2H/(bG)$ FLOPs/byte。在 tensor parallel 中，若 KV heads 少于 TP ranks，按 head 切分可能需要复制部分 KV，此时单卡实际节省量还取决于布局。
+
+**与 SWA 组合**　GQA 决定不同 query heads 共享哪份 K/V，SWA 决定每份 K/V 要读哪些位置。将第 3 节环形缓存的形状改为 `[W, G, dk]` 和 `[W, G, dv]`，最后一行改为 `return gqa_step(q, keys, values)`，就得到第 8 节算例中的 SWA + GQA。
+
+# 5. MLA (Multi-Head Latent Attention) · 2024.05
+
+**核心思路**　每个位置 $s$ 只缓存两部分数据。一部分是由 hidden state 联合下投影得到的 $r$ 维压缩向量 $c_s$（KV latent），另一部分是做过 RoPE 的 $d_p$ 维位置 key $k_s^R$。全部 $H$ 个 heads 共享这两部分，但每头都有自己的升维矩阵，用来恢复 content key 和 value。
+
+设当前可见的前缀长度为 $L$。若每步都把 $L$ 个 latent 还原成 $L\times H$ 份 K/V，就会引入大量临时读写。如何直接在压缩表示上做 attention？
+
+## 5.1. 通过矩阵结合律吸收升维矩阵 (Weight Absorption)
+
+采用行向量记法。把 $L$ 个 latent 按行堆叠成 $C\in\mathbb R^{L\times r}$，位置 key 堆叠成 $K^R\in\mathbb R^{L\times d_p}$。第 $h$ 个 head 用 $U_h^K$ 和 $U_h^V$ 分别将 latent 升维成 $d_c$ 维的内容 key 和 $d_v$ 维的 value。
+
+$$
+K_h^C=CU_h^K,\quad V_h=CU_h^V,\qquad
+U_h^K\in\mathbb R^{r\times d_c},\quad U_h^V\in\mathbb R^{r\times d_v}.
+$$
+
+当前 query 分成 $d_c$ 维内容分量 $q_h^C$ 和已旋转的 $d_p$ 维位置分量 $q_h^R$。
+
+**第一步，把 key 的升维移到 query 侧。** 对当前 query，只需做一次 $q_h^C(U_h^K)^\top$，得到一个 $r$ 维向量，后续直接和所有 latent 做点积：
+
+$$
+q_h^C(K_h^C)^\top=q_h^C(CU_h^K)^\top
+=\underbrace{q_h^C(U_h^K)^\top}_{1\times r}C^\top.
+$$
+
+**第二步，把 value 的升维移到加权求和后。** 加上独立的 RoPE 分支，得到第 $h$ 个 head 的位置权重 $p_h$ 和输出 $o_h$：
+
+$$
+p_h=\operatorname{softmax}\left(
+\frac{[q_h^C(U_h^K)^\top]C^\top+q_h^R(K^R)^\top}{\sqrt{d_c+d_p}}
+\right),\qquad
+o_h=p_h(CU_h^V)=(p_h C)U_h^V.
+$$
+
+![图 5. 一份 C 同时参与打分和 value 聚合，位置分量只参与打分](figures/135311-mla.png#0.5)
+
+**为什么要解耦 RoPE？** 记 $R_t$、$R_s$ 分别为 query 位置 $t$、key 位置 $s$ 的旋转矩阵。若给展开后的完整 content key 逐位置做 RoPE，打分中会出现 $q_h R_t R_s^\top (U_h^K)^\top c_s^\top$。中间的 $R_s$ 随 key 位置变化，无法预先算出一个对所有 $s$ 通用的吸收后 query。将位置相关部分单独拿出来，content 分支就能复用同一个变换结果。
+
+## 5.2. 两条等价的计算路径
+
+DeepSeek-V3 的 `inference/model.py` 中，`MLA.forward` 将下投影结果拆成两部分。`kv_cache` 保存经 RMSNorm 的 latent，`pe_cache` 保存旋转后的共享 key。Q 的低秩投影只影响当前 query 的生成，无需写入历史缓存。
+
+下面只计算一个 head。`C` 和 `pos_keys` 是共享缓存，`q_content`、`q_pos` 是当前 query 的两部分。`U_key` 和 `U_value` 是这个 head 的两张升维矩阵。先看直接展开的写法。
+
+```python
+def mla_expanded(q_content, q_pos, C, pos_keys, U_key, U_value):
+    # C: [L, r]    pos_keys: [L, dp]
+    keys = C @ U_key                       # [L, dc]，每个位置都升维
+    values = C @ U_value                   # [L, dv]
+
+    content_score = keys @ q_content       # [L]
+    position_score = pos_keys @ q_pos      # [L]
+    scale = 1 / np.sqrt(len(q_content) + len(q_pos))
+    weights = softmax((content_score + position_score) * scale)
+    return weights @ values                # [dv]
+```
+
+再看吸收后的写法。打分前只变换一次 query，聚合后只变换一次加权结果。对照上面的代码，位置分支和 softmax 完全相同。
+
+```python
+def mla_absorbed(q_content, q_pos, C, pos_keys, U_key, U_value):
+    latent_query = q_content @ U_key.T     # [dc] → [r]
+    content_score = C @ latent_query       # [L]，直接和缓存打分
+    position_score = pos_keys @ q_pos      # [L]
+    scale = 1 / np.sqrt(len(q_content) + len(q_pos))
+    weights = softmax((content_score + position_score) * scale)
+
+    latent_output = weights @ C            # [L] @ [L, r] → [r]
+    return latent_output @ U_value         # [r] → [dv]
+```
+
+注意 `scale` 沿用吸收前的维度 $d_c+d_p$，即使现在实际计算点积的维度为 $r+d_p$。这里忽略 YaRN 等额外的缩放。两条路径在实数算术下等价，低精度计算可能因运算顺序不同产生舍入误差。
+
+## 5.3. 性能分析
+
+| 路径     | 每个 head、每个有效位置对的 FLOPs | 额外计算                                          |
+| -------- | --------------------------------: | ------------------------------------------------- |
+| 展开 K/V |                  $2(d_c+d_p+d_v)$ | 每个 key 位置升维一次，可供多个 query 复用        |
+| 吸收投影 |                       $2(2r+d_p)$ | 每个 query、每头另做约 $2r(d_c+d_v)$ FLOPs 的变换 |
+
+以 $r=512,d_c=d_v=128,d_p=64$ 为例，每对的核心计算量从 640 增至 2176 FLOPs，恰为 3.4 倍。另一方面，吸收路径每个 token 只常驻 $512+64=576$ 个元素，和 head 数无关。
+
+- **训练 / prefill** 有很多 query 可以复用已展开的 K/V。显式升维后用较小的 head dim 做 attention，常能减少核心矩阵乘开销。推理 prefill 仍可只把压缩表示留给后续 decode。
+- **Decode** 只有一个新 query 时，吸收路径避免重新展开整个前缀，便于多个 heads 复用同一份 latent。收益取决于 kernel 能否复用加载的数据，以及增大的点积维度是否让计算成为瓶颈。
+
+# 6. DSA (DeepSeek Sparse Attention) · 2025.09
+
+**核心思路**　[DeepSeek-V3.2-Exp](https://api-docs.deepseek.com/news/news250929/) 首次公开了 DSA。它在 MLA 的基础上训练一个轻量的 Lightning Indexer。当前 query 位于 $t$，前缀有 $L=t+1$ 个可见位置（含自身）。indexer 从中选出得分最高的至多 $K$ 个位置。全部 $H$ 个主 attention heads 共享这组选中位置，各自计算 softmax 权重。
+
+![图 6. 八个候选位置中选中 1、4、7，两个主 heads 共享位置但概率不同](figures/135415-dsa.png#0.5)
+
+图 6 中，indexer 选出的位置集合为 $\{1,4,7\}$。按位置升序列出，head 0 最关注位置 4，head 1 最关注位置 1。两者都可以与 indexer 的排序不同。未入选的位置也保留在缓存里，下一个 query 仍有机会选中它们。
+
+## 6.1. Lightning Indexer 与主 attention
+
+除主缓存外，每个位置 $s$ 保存一个 $d_I$ 维 index key $k_s^I$。indexer 有 $H_I$ 个 heads，第 $j$ 个 head 为当前 token 生成一个 $d_I$ 维 query $q_{t,j}^I$ 和一个标量权重 $w_{t,j}$。把缩放并入权重，位置 $s$ 的总分 $I_{t,s}$ 和选中集合 $\mathcal S_t$ 为
+
+$$
+I_{t,s}=\sum_{j=1}^{H_I} w_{t,j}
+\operatorname{ReLU}\left(q_{t,j}^I\cdot k_s^I\right),\qquad
+\mathcal S_t=\operatorname{TopKIndices}_{s\le t}(I_{t,s},\min(K,t+1)).
+$$
+
+**第一步，选位置。** 所有 index heads 读同一张 `index_keys`。每头先对自己的点积做 ReLU，再乘该头的权重，最后把各头结果加起来。
+
+```python
+def select_positions(index_queries, index_keys, head_weights, top_k):
+    # index_queries: [HI, dI]    index_keys: [L, dI]
+    L = len(index_keys)
+    if L <= top_k:
+        return np.arange(L)                # 全部可见，无需筛选
+
+    scores = np.zeros(L, dtype=np.float32)
+    for j in range(len(index_queries)):
+        dots = index_keys @ index_queries[j]
+        positive = np.maximum(dots, 0)     # ReLU
+        scores += head_weights[j] * positive
+
+    ranked = np.argsort(-scores)           # 按分数从高到低排列位置
+    return ranked[:top_k]                  # 只返回位置编号
+```
+
+**第二步，取出对应的缓存，再算主 attention。** 令 `C` 的每行是一个 $r$ 维 MLA latent，`pos_keys` 的每行是一个 $d_p$ 维位置 key。`ids` 是上一步得到的位置编号。第 5 节的 `mla_absorbed` 只需换掉这两份输入。
+
+```python
+def dsa_step(ids, q_content, q_pos, C, pos_keys, U_key, U_value):
+    selected_C = C[ids]                    # 只取选中的 latent
+    selected_pos = pos_keys[ids]           # 同一批位置，顺序必须一致
+
+    outputs = []
+    for h in range(len(q_content)):
+        out = mla_absorbed(q_content[h], q_pos[h],
+                           selected_C, selected_pos, U_key[h], U_value[h])
+        outputs.append(out)
+    return np.stack(outputs)
+```
+
+调用时，先执行 `ids = select_positions(index_queries, index_keys, head_weights, top_k)`，再把 `ids` 传给 `dsa_step`。图 6 中 `ranked[:3]` 返回 `[4, 1, 7]`，图中按原位置显示为 `[1, 4, 7]`。只要两份缓存使用相同的排列，最终加权和就相同。实际 kernel 可直接做 Top-K，省去示例中的全排序。
+
+整段 prefill 时，每行 query 的可见前缀都不同，必须先排除未来位置，再做 Top-$K$。只在最后给主 attention 加 causal mask 可能让未来 token 抢走本该留给历史 token 的名额。
+
+## 6.2. Top-K 不可导，indexer 如何训练？
+
+DeepSeek-V3.2 技术报告采用两阶段训练：
+
+1. **Dense warm-up**。冻结主模型，保留 dense attention。将主 attention 各头的 softmax 概率相加，再在 token 维归一化得到目标分布 $p$，用 $D_{\mathrm{KL}}(p\parallel\operatorname{softmax}(I))$ 训练 indexer。
+2. **Sparse training**。启用 Top-$K$，主模型根据语言建模 loss 更新。仅在选中的集合上对齐两种分布。indexer 的输入做 `detach`，目标分布也停止梯度，indexer 只接收对齐 loss 的梯度。
+
+## 6.3. 性能分析
+
+令 $K'=\min(K,L)$。对吸收后的 MLA，decode 一步的主要点积和聚合开销为
+
+$$
+\underbrace{2LH_Id_I}_{\text{indexer}}+
+\underbrace{2HK'(2r+d_p)}_{\text{sparse MLA}}.
+$$
+
+- **训练 / prefill** 设整段序列长为 $T$，主分支处理 $\sum_{i=1}^{T}\min(i,K)$ 个位置对，$T\ge K$ 时为 $TK-K(K-1)/2$。indexer 仍检查 $T(T+1)/2$ 对。因此主分支可近似按 $TK$ 增长，端到端仍有二次项。
+- **缓存容量**包含完整的 MLA cache 和所有 index keys。设主缓存每个元素占 $b$ bytes，每步理想读取量为 $Lb_I+K'b(r+d_p)$ bytes，其中 $b_I$ 是每个位置的 index key 连同量化 scale 的字节数。Top-K、非连续读取和负载不均也需要时间。
+- **实现差异**可以直接对照 DeepSeek-V3.2 的 `Indexer.forward` 和 `MLA.forward`。公开参考版先计算全量 `scores`，再通过 `scatter_` 构造 `index_mask`。它方便验证结果，但已经执行的全量矩阵乘不会被 mask 消除。要省掉这部分工作，需要在主分支计算前拿到索引，再按索引加载并计算。短序列时，连续的 dense kernel 反而可能更快。
+
+# 7. KDA (Kimi Delta Attention) · 2025.10
+
+**核心思路**　在位置 $t$，每个 head 接收 $d_k$ 维的 query $q_t$ 和 key $k_t$，以及 $d_v$ 维的 value $v_t$。历史保存在固定大小的状态矩阵 $S_t\in\mathbb R^{d_k\times d_v}$ 中。到达一个新 token 时，先逐通道衰减历史，用当前 key 读出旧预测，再只写入预测与目标 value 之间的差值，最后用 query 读出更新后的状态。
+
+## 7.1. 从 Linear Attention 到 Delta Rule
+
+这一节用列向量。用 $s$ 遍历从序列起点到 $t$ 的位置，$o_t$ 表示当前输出。先去掉 softmax 和归一化项，最简单的线性 attention 可以交换求和与点积的次序：
+
+$$
+o_t=\sum_{s\le t}v_s(k_s^\top q_t)
+=\left(\sum_{s\le t}k_s v_s^\top\right)^\top q_t
+=S_t^\top q_t,\qquad S_t=S_{t-1}+k_t v_t^\top.
+$$
+
+若同一个单位向量 $k$ 先后对应 $v_1,v_2$，从零状态开始连续写两次，读出来的是 $v_1+v_2$。如果第二条信息是在纠正第一条，更合适的做法是先问当前状态会返回什么，再把差额写进去。
+
+令单步重构损失为 $\mathcal L(S)=\tfrac12\|S^\top k_t-v_t\|_2^2$，对 $S$ 做一步学习率为 $\beta_t$ 的梯度下降，即得到 Delta Rule。KDA 在这一步之前加入衰减。向量 $\alpha_t$ 的每个元素控制状态矩阵一行的保留比例，$\bar S_t$ 是衰减后的状态，$\hat v_t$ 是用当前 key 读出的预测值。
+
+$$
+\begin{aligned}
+\bar S_t &= \operatorname{Diag}(\alpha_t)S_{t-1},\\
+\hat v_t &= \bar S_t^\top k_t,\\
+S_t &= \bar S_t+\beta_t k_t(v_t-\hat v_t)^\top,\\
+o_t &= S_t^\top q_t.
+\end{aligned}
+$$
+
+这里的「梯度下降」只用于推导前向更新规则。$S$ 是当前序列的运行状态，和 optimizer 更新的模型参数分开管理。
+
+![图 7. 二维 KDA 状态的逐通道衰减和秩一修正](figures/135510-kda.png#0.5)
+
+图 7 中 $k_t=(1,0)^\top$，第二行不会被本次残差更新。更一般地，若 $\|k_t\|_2=1$，则
+
+$$
+S_t^\top k_t=(1-\beta_t)\hat v_t+\beta_t v_t.
+$$
+
+因此 $\beta_t=1$ 时，沿这个 key 方向的旧预测被完整替换。若另一个 key 与它不正交，也会受到这次写入的影响。这解释了有限状态为何可能发生信息干扰。
+
+## 7.2. Gated DeltaNet 与 KDA 的区别
+
+| 方法           | 衰减系数                                | 如何写入                               |
+| -------------- | --------------------------------------- | -------------------------------------- |
+| 简单线性累加   | 无                                      | $k_t v_t^\top$                         |
+| DeltaNet       | 无                                      | 写入预测残差                           |
+| Gated DeltaNet | 每个 token、每个 head 一个标量          | 整张状态先乘同一个标量，再写入残差     |
+| KDA            | 每个 token、每个 head 一个 $d_k$ 维向量 | 不同行可保留不同比例的历史，再写入残差 |
+
+Kimi Linear 中，Q/K/V 投影后经过短因果卷积和 SiLU，Q/K 再做 L2 normalization。$\alpha$ 由低秩投影和衰减函数生成，$\beta$ 由标量投影加 sigmoid 得到。
+
+下面只更新一个 head。序列开始时 `state` 为全零矩阵。`alpha` 给出每一行保留多少，标量 `beta` 控制本次写入多少。
+
+```python
+def kda_step(query, key, value, alpha, beta, state):
+    # state: [dk, dv]    query, key, alpha: [dk]    value: [dv]
+    decayed = state.copy()
+    for i in range(len(key)):
+        decayed[i] *= alpha[i]             # 1. 每一行独立衰减
+
+    prediction = key @ decayed             # 2. 旧状态对当前 key 的预测
+    error = value - prediction             # 3. 还差多少
+
+    updated = decayed.copy()
+    for i in range(len(key)):
+        updated[i] += beta * key[i] * error  # 4. 按 key 的分量修正每一行
+
+    output = query @ updated               # 5. 读更新后的状态
+    return output, updated                 # updated 传给下一个 token
+```
+
+代入图 7 的数值，令 query 和 key 都取第一行。两次读操作的结果分别是 `[2, 1]` 和 `[5, 2]`，中间的写入量为 `0.5 * ([8, 3] - [2, 1]) = [3, 1]`。
+
+```python
+state = np.array([[4, 2], [2, 4]], dtype=np.float32)
+query = key = np.array([1., 0.])
+value = np.array([8., 3.])
+alpha = np.array([0.5, 1.0])
+output, state = kda_step(query, key, value, alpha, 0.5, state)
+# output = [5, 2]，state = [[5, 2], [2, 4]]
+```
+
+随后对每个 head 的 `output` 做 RMSNorm，与由当前输入计算的 sigmoid 输出门逐元素相乘，再拼接并做 output projection。实际 decode 除了 $S$ 还需保存短卷积的历史。处理 packed sequences 时，两个独立样本之间要同时重置这两类状态。
+
+## 7.3. 递推如何并行训练？
+
+令 $I$ 为 $d_k$ 阶单位矩阵，$A_t$ 表示旧状态的变换，$B_t$ 表示新写入项。将一次更新写为 $S_t=A_tS_{t-1}+B_t$，其中
+
+$$
+A_t=(I-\beta_t k_t k_t^\top)\operatorname{Diag}(\alpha_t),\qquad
+B_t=\beta_t k_t v_t^\top.
+$$
+
+连续两步可合成为 $(A_2A_1,\ A_2B_1+B_2)$。一整块 token 同样能表示成对块首状态的一次仿射变换。直接构造稠密 $A_t$ 并逐个相乘很贵，KDA 的 chunkwise 算法利用对角衰减和秩一修正，在块内批量计算 key 之间的依赖，通过下三角求解得到修正量，再在块之间传递状态。这样能用矩阵乘处理块内工作，避免训练时按 token 发射大量小 kernel。
+
+- **训练 / prefill** 对长度为 $T$ 的序列和 $H$ 个 heads，逐步递推的算术复杂度为 $\Theta(THd_kd_v)$。固定 head 维度和 chunk size 时，分块算法也随 $T$ 线性增长，但有额外的块内计算。训练时仍需保存或重算中间激活，只有推理的递推状态大小与长度无关。
+- **Decode** 设一个状态元素占 $b_s$ bytes，每步读写 $b_sHd_kd_v$ bytes 的状态各一次，核心更新为 $\Theta(Hd_kd_v)$。需要避免把 `decayed`、外积和 `updated` 分别写回 HBM。短上下文时，一张 FP32 状态矩阵可能比短 KV cache 更大。
+- **混合架构**中，Kimi Linear 每 3 层 KDA 配 1 层全局 MLA，后者使用 NoPE。按位置增长的缓存仍存在于全局层中。报告第 6.3 节在 1M 上下文讨论的 2.3 倍加速和考虑扩大 batch 后最高 6.3 倍的理论加速，比较口径不同，不能直接套用到单个 KDA kernel。
+
+# 8. 性能对比
+
+## 8.1. 序列变长时，开销如何变化？
+
+训练和 prefill 看整段长度 $T$，decode 看当前可见长度 $L$。DSA 每步最多选 $K$ 个位置，实际选中 $K'=\min(K,L)$ 个。SWA 的窗口大小为 $W$，有效长度为 $W'=\min(W,L)$。
+
+计算单层单序列的容量时，$H$、$G$ 分别表示 Q、KV 的 head 数，$d_k,d_v$ 分别表示每头 Q/K、V 的维度。MLA 每个位置保存 $r$ 维 latent 和 $d_p$ 维位置 key。每个 KV 元素、每个 KDA 状态元素分别占 $b,b_s$ bytes，DSA 还需为每个位置保存 $b_I$ bytes 的索引数据。
+
+| 单层方法  | 训练 / prefill 前向           | Decode 一步                     | 常驻状态 (bytes)          |
+| --------- | ----------------------------- | ------------------------------- | ------------------------- |
+| MHA       | $O(T^2)$                      | $O(L)$                          | $bLH(d_k+d_v)$            |
+| MQA       | $O(T^2)$                      | $O(L)$                          | $bL(d_k+d_v)$             |
+| SWA + GQA | $O(TW)$                       | $O(W')$                         | $bW'G(d_k+d_v)$ 有效数据  |
+| GQA       | $O(T^2)$                      | $O(L)$                          | $bLG(d_k+d_v)$            |
+| MLA       | $O(T^2)$                      | $O(L)$                          | $bL(r+d_p)$               |
+| DSA + MLA | 主分支 $O(TK)$，索引 $O(T^2)$ | 主分支 $O(K')$，索引扫描 $O(L)$ | $L[b(r+d_p)+b_I]$         |
+| KDA       | $O(T)$                        | $O(1)$                          | $b_sHd_kd_v$ 加短卷积状态 |
+
+## 8.2. 一个 32K decode 的例子
+
+取 $L=32768,H=128,d_k=d_v=128$。GQA 和 SWA + GQA 均用 $G=8$，后者的窗口大小为 $W=4096$。MLA 的每头内容维度 $d_c=128$，位置维度 $d_p=64$，latent 维度 $r=512$。DSA 的 indexer 有 $H_I=64$ 个 heads，每头维度 $d_I=128$，每次最多选 $K=2048$ 个位置。这些 MLA、DSA 维度取自 DeepSeek-V3.2，其他行是为对照构造的配置。统一用 BF16 KV、FP32 递推状态。indexer 每个位置存 128 个 FP8 元素和 1 个 FP32 scale，即 $b_I=132$ bytes。
+
+| 方法            | 常驻容量 (MiB) | 一步理想读取 (MiB) | 一步核心计算 (GFLOPs) |
+| --------------- | -------------: | -----------------: | --------------------: |
+| MHA             |           2048 |               2048 |                 2.147 |
+| MQA，1 KV head  |             16 |                 16 |                 2.147 |
+| SWA + GQA       |             16 |                 16 |                 0.268 |
+| GQA，8 KV heads |            128 |                128 |                 2.147 |
+| MLA，吸收投影   |             36 |                 36 |                 9.127 |
+| DSA + MLA       |         40.125 |              6.375 |                 1.107 |
+| KDA，单个递推层 |              8 |          8，另写 8 |              约 0.015 |
+
+$1\ \mathrm{MiB}=2^{20}$ bytes，$1\ \mathrm{GFLOP}=10^9$ FLOPs。理想读取量按每份所需数据跨头复用、只读一次计算。一次乘加计 2 FLOPs。KDA 的近似值按逐元素衰减 1 次、预测点积 2 次、外积乘加 2 次、输出点积 2 次计，即 $7Hd_kd_v$，省略低阶项和短卷积。其余行只计打分与加权求和，DSA 加上 indexer 点积。不计 Top-K、权重读取、额外投影、片上缓存命中和并行通信。以上是**算术估算，不是端到端测速**。
+
+几个容易误判的地方：
+
+1. **为什么 MLA 还比 MQA 多占 20 MiB？** 本例 MQA 每个 token 只存 $128+128=256$ 个元素，MLA 存 576 个。MLA 的优势是以一个共享 latent 支持各头不同的 K/V 升维矩阵。它能大幅压缩 MHA 的缓存，但未必比单个 KV head 更小。
+2. **为什么 DSA 保存得更多，却读得更少？** 主缓存为 $32768\times576\times2=36$ MiB，索引缓存另占 $32768\times132=4.125$ MiB。每步读取完整索引和 $2048/32768$ 的主缓存，合计 $4.125+2.25=6.375$ MiB。主分支计算缩小 16 倍，加入索引点积后，dense MLA 的核心计算量约为 DSA 的 $9.127/1.107\approx8.2$ 倍。
+3. **KDA 何时才更省容量？** 本例中 FP32 状态占 8 MiB，GQA 每个 token 占 $8\times256\times2=4096$ bytes，两者在 $L=2048$ 时一样大。若改和每 token 1152 bytes 的 MLA 比，则需要约 7282 tokens 才相等。这是容量交点，实际速度交点还受状态写回和 kernel 效率影响。
+
+## References
+
+1. [Attention Is All You Need](https://arxiv.org/abs/1706.03762)，第 3.2 节，scaled dot-product attention 与 MHA。
+2. [Fast Transformer Decoding: One Write-Head is All You Need](https://arxiv.org/abs/1911.02150)，MQA 与增量推理。
+3. [Sparse Transformer](https://arxiv.org/abs/1904.10509) 第 4.3 节和 [Longformer](https://arxiv.org/abs/2004.05150) 第 3 节，局部因果窗口与滑动窗口注意力。
+4. [Mistral 7B](https://arxiv.org/abs/2310.06825)，滑动窗口与 rolling buffer cache。
+5. [GQA](https://arxiv.org/abs/2305.13245)，分组共享 K/V。
+6. [DeepSeek-V2](https://arxiv.org/abs/2405.04434)，第 2.1 节的 MLA 与 decoupled RoPE。实现可对照 [DeepSeek-V3 的 MLA.forward](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py)。
+7. [DeepSeek-V3.2-Exp 发布公告](https://api-docs.deepseek.com/news/news250929/) 及 [DeepSeek-V3.2](https://arxiv.org/html/2512.02556v1)，第 2 节的 indexer、训练和推理。另见 [模型配置](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json) 与 [Indexer、MLA 参考实现](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/inference/model.py)。
+8. [Kimi Linear](https://arxiv.org/html/2510.26692v1)，式 (1)、第 4 节、第 6.3 节及附录 B/C。另见 [Flash Linear Attention 的 KDA kernels](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/kda)。
+9. [FlashAttention](https://arxiv.org/abs/2205.14135)，分块 softmax、HBM 访问及反向重算。
+10. [Chunyu Xue · Post cards](https://dicardox.github.io/#post-cards)，同系列文章 *Training Techniques: ZeRO / FSDP / HSDP* 和 *Training Techniques: Mixed Precision Training*。
