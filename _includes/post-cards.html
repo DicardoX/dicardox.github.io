@@ -74,7 +74,10 @@
   {% assign A_attr = A_attr | push: card_tags_l %}
   {% capture chips_html %}{% for t in card_tags %}<button type="button" class="post-chip" data-tag="{{ t | downcase | escape }}">#{{ t | escape }}</button>{% endfor %}{% endcapture %}
   {% assign A_chips = A_chips | push: chips_html %}
-  {% capture body_html %}{{ m.content | markdownify }}{% endcapture %}
+  {% comment %} m.content is already rendered HTML (Jekyll 3.x renders
+      collection documents in place); running markdownify again would mangle
+      kramdown's \[ \] display-math output, so output it directly {% endcomment %}
+  {% capture body_html %}{{ m.content }}{% endcapture %}
   {% comment %} Relative figure paths resolve against the card directory,
       published at /post/<dir>/figures/ {% endcomment %}
   {% if segs.size > 2 %}

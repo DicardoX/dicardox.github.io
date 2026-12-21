@@ -711,8 +711,7 @@
   function openEditor() {
     if (editing) { clearEditorFields(); }
     editing = null;
-    tempDir = null;
-    tempFigures = [];
+    pendingUploads = [];
     figureData = {};
     clearFiguresList();
     if (editorTitle) { editorTitle.textContent = 'New card'; }
@@ -788,8 +787,7 @@
     document.getElementById('post-new-body').value = parsed.body;
     var err = document.getElementById('post-editor-error');
     if (err) { err.hidden = true; }
-    tempDir = null;
-    tempFigures = [];
+    pendingUploads = [];
     figureData = {};
     clearFiguresList();
     setPreviewOpen(false);
@@ -870,17 +868,15 @@
   }
 
   /* ---------- Figures: each card lives in _post/<dir>/ (card.md + figures/) ----------
-     Images uploaded while creating a card go to a temporary directory
-     (_post/tmp_figures_<dir>) because the card directory only gets its final
-     name (time + title) when the card is saved. Saving moves the images into
-     the real figures/ folder; cancelling the editor deletes the temp files */
+     Images chosen in the editor are kept locally (pendingUploads) and pushed
+     to the repo only when the card is saved. Cancelling the editor simply
+     discards them, so no orphan files or cleanup commits are created */
 
   var figuresEl = document.getElementById('post-figures');
   var figInput = document.getElementById('post-fig-input');
   var figUploadBtn = document.getElementById('post-fig-upload');
   var figToggle = null;    // the "Show all figures" button, created on demand
-  var tempDir = null;      // '_post/tmp_figures_<dir>' while a new card has unsaved uploads
-  var tempFigures = [];    // [{ name, sha }] uploaded into tempDir this session
+  var pendingUploads = []; // [{ name, rel, dataUrl, uploaded }] chosen this session, pushed on save
   var figureData = {};     // 'figures/x.png' -> dataURL, for previews before Pages rebuilds
   var MAX_IMG_BYTES = 5 * 1024 * 1024;
 
@@ -999,16 +995,8 @@
     ta.focus();
   }
 
-  function setUploadBusy(busy) {
-    if (figUploadBtn) {
-      figUploadBtn.disabled = busy;
-      figUploadBtn.textContent = busy ? 'Uploading…' : 'Upload';
-    }
-  }
-
   function uploadFigure(file) {
-    var token = getToken();
-    if (!token) {
+    if (!getToken()) {
       window.alert('Please sign in first (Admin Login on the left).');
       return;
     }
@@ -1027,52 +1015,21 @@
     var name = pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds()) + '-' + slugify(stem) + '.' + ext;
     var rel = 'figures/' + name;
 
-    // Existing card: upload straight into its figures/ folder. New card: the
-    // final directory name is only fixed at save time, so park the image in a
-    // temporary directory until then
-    var path;
-    if (editing) {
-      path = '_post/' + editingDir() + '/' + rel;
-    } else {
-      if (!tempDir) {
-        var t = document.getElementById('post-new-title').value.trim();
-        tempDir = '_post/tmp_figures_' + fmtDate(now) + '-' + pad2(now.getHours()) + '-' + pad2(now.getMinutes()) + '-' + slugify(t || 'card');
-      }
-      path = tempDir + '/' + name;
-    }
-
-    setUploadBusy(true);
+    // No API call here: the file only enters the repo when the card is saved
     var reader = new FileReader();
     reader.onload = function () {
       var dataUrl = reader.result;
-      ghApi('PUT', '/repos/' + repo + '/contents/' + encodeURI(path), token, {
-        message: 'Add figure: ' + name,
-        content: dataUrl.slice(dataUrl.indexOf(',') + 1)
-      })
-        .then(function (res) {
-          checkResponse(res);
-          return res.json();
-        })
-        .then(function (data) {
-          var sha = data && data.content && data.content.sha;
-          if (!editing && sha) { tempFigures.push({ name: name, sha: sha }); }
-          figureData[rel] = dataUrl;
-          addFigureRow(rel, path);
-          insertAtCursor(bodyInput, '![](' + rel + ')');
-          // Place the cursor inside the brackets so the caption (alt) can be
-          // typed right away
-          bodyInput.selectionStart = bodyInput.selectionEnd = bodyInput.selectionStart - rel.length - 3;
-          if (previewOpen) { renderPreview(); }
-          refreshHeatmap();
-        })
-        .catch(function (e) {
-          window.alert(e.message || 'Upload failed — please retry.');
-        })
-        .then(function () { setUploadBusy(false); });
+      pendingUploads.push({ name: name, rel: rel, dataUrl: dataUrl, uploaded: false });
+      figureData[rel] = dataUrl;
+      addFigureRow(rel, null);
+      insertAtCursor(bodyInput, '![](' + rel + ')');
+      // Place the cursor inside the brackets so the caption (alt) can be
+      // typed right away
+      bodyInput.selectionStart = bodyInput.selectionEnd = bodyInput.selectionStart - rel.length - 3;
+      if (previewOpen) { renderPreview(); }
     };
     reader.onerror = function () {
       window.alert('Could not read the file.');
-      setUploadBusy(false);
     };
     reader.readAsDataURL(file);
   }
@@ -1080,11 +1037,23 @@
   function deleteFigure(row, btn) {
     var rel = row.getAttribute('data-rel');
     var path = row.getAttribute('data-path');
+    // Pending uploads are local-only: just discard, nothing to delete remotely
+    for (var i = 0; i < pendingUploads.length; i++) {
+      if (pendingUploads[i].rel === rel) {
+        pendingUploads.splice(i, 1);
+        delete figureData[rel];
+        if (row.parentNode) { row.parentNode.removeChild(row); }
+        updateFiguresCollapse();
+        if (previewOpen) { renderPreview(); }
+        return;
+      }
+    }
     var token = getToken();
     if (!token) {
       window.alert('Please sign in first (Admin Login on the left).');
       return;
     }
+    if (!path) { return; }
     if (!window.confirm('Delete ' + path + '?\nThe image reference in the content is not removed automatically.')) {
       return;
     }
@@ -1105,7 +1074,6 @@
       })
       .then(function () {
         delete figureData[rel];
-        tempFigures = tempFigures.filter(function (f) { return ('figures/' + f.name) !== rel; });
         if (row.parentNode) { row.parentNode.removeChild(row); }
         updateFiguresCollapse();
         if (previewOpen) { renderPreview(); }
@@ -1117,41 +1085,22 @@
       });
   }
 
-  // Move the session's temp uploads into the saved card's figures/ folder
-  function moveTempFigures(dir, token) {
-    if (!tempDir || !tempFigures.length) { return Promise.resolve(); }
-    var fromDir = tempDir;
-    var moves = tempFigures.map(function (f) {
-      var cached = figureData['figures/' + f.name];
-      var contentP = cached
-        ? Promise.resolve(cached.slice(cached.indexOf(',') + 1))
-        : ghApi('GET', '/repos/' + repo + '/contents/' + encodeURI(fromDir + '/' + f.name), token)
-            .then(function (res) {
-              if (!res.ok) { throw new Error('GitHub API error (' + res.status + ').'); }
-              return res.json();
-            })
-            .then(function (data) { return data.content.replace(/\s/g, ''); });
-      return contentP
-        .then(function (b64) {
-          return ghApi('PUT', '/repos/' + repo + '/contents/' + encodeURI('_post/' + dir + '/figures/' + f.name), token, {
-            message: 'Add figure: ' + f.name,
-            content: b64
-          }).then(checkResponse);
+  // Push this session's figures into the saved card's figures/ folder; files
+  // that already made it are flagged so a failed save can be retried safely
+  function uploadPendingFigures(dir, token) {
+    var uploads = pendingUploads.filter(function (f) { return !f.uploaded; });
+    var chain = Promise.resolve();
+    uploads.forEach(function (f) {
+      chain = chain.then(function () {
+        return ghApi('PUT', '/repos/' + repo + '/contents/' + encodeURI('_post/' + dir + '/figures/' + f.name), token, {
+          message: 'Add figure: ' + f.name,
+          content: f.dataUrl.slice(f.dataUrl.indexOf(',') + 1)
         })
-        .then(function () {
-          return ghApi('DELETE', '/repos/' + repo + '/contents/' + encodeURI(fromDir + '/' + f.name), token, {
-            message: 'Remove temp figure: ' + f.name,
-            sha: f.sha
-          }).then(checkResponse);
-        })
-        .then(function () {
-          tempFigures = tempFigures.filter(function (x) { return x.name !== f.name; });
-        });
+          .then(checkResponse)
+          .then(function () { f.uploaded = true; });
+      });
     });
-    return Promise.all(moves).then(function () {
-      tempDir = null;
-      tempFigures = [];
-    });
+    return chain;
   }
 
   // Move every figure of a card to a renamed directory
@@ -1190,25 +1139,8 @@
       });
   }
 
-  // Best-effort cleanup when the editor is closed without saving
-  function cleanupTempFigures() {
-    if (!tempDir || !tempFigures.length) { return; }
-    var token = getToken();
-    var fromDir = tempDir;
-    var files = tempFigures;
-    tempDir = null;
-    tempFigures = [];
-    if (!token) { return; }
-    files.forEach(function (f) {
-      ghApi('DELETE', '/repos/' + repo + '/contents/' + encodeURI(fromDir + '/' + f.name), token, {
-        message: 'Delete temp figure: ' + f.name,
-        sha: f.sha
-      }).then(function () { /* best effort */ }, function () { /* best effort */ });
-    });
-  }
-
   function closeEditor() {
-    cleanupTempFigures();
+    pendingUploads = [];   // nothing was pushed yet, so cancelling is free
     clearEditorFields();
     closeModal(editorModal);
   }
@@ -1303,16 +1235,23 @@
     return out.join('');
   }
 
-  /* Keep $...$ math intact through the markdown parser (marked would
-     otherwise treat characters like _ as emphasis and break the formula);
-     KaTeX renders it afterwards. Only $...$ is supported — $$ and \[ \]
-     are mangled by kramdown when the site is built */
+  /* Keep math intact through the markdown parser (marked would otherwise
+     treat characters like _ as emphasis and break the formula); KaTeX renders
+     it afterwards. Mirrors kramdown on the built site: $...$ stays inline,
+     $$...$$ on a single line becomes \( \) inline math, and a $$...$$ block
+     becomes \[ \] display math */
   function protectMath(text) {
     var store = [];
-    var out = text.replace(/\$[^$\n]+?\$/g, function (m) {
-      store.push(m);
-      return 'xMATHGUARDx' + (store.length - 1) + 'x';
-    });
+    var out = text
+      .replace(/\$\$([\s\S]+?)\$\$/g, function (m, inner) {
+        var block = inner.indexOf('\n') !== -1;
+        store.push(block ? '\\[' + inner + '\\]' : '\\(' + inner.trim() + '\\)');
+        return 'xMATHGUARDx' + (store.length - 1) + 'x';
+      })
+      .replace(/\$[^$\n]+?\$/g, function (m) {
+        store.push(m);
+        return 'xMATHGUARDx' + (store.length - 1) + 'x';
+      });
     return { text: out, store: store };
   }
 
@@ -1323,11 +1262,16 @@
   }
 
   // KaTeX (vendored locally) renders math synchronously; the post area is
-  // marked tex2jax_ignore so the site-wide MathJax leaves it to KaTeX
+  // marked tex2jax_ignore so the site-wide MathJax leaves it to KaTeX.
+  // kramdown emits \[ \] (display) and \( \) (inline) from $$...$$
   function typesetMath(el) {
     if (el && window.renderMathInElement) {
       renderMathInElement(el, {
-        delimiters: [{ left: '$', right: '$', display: false }],
+        delimiters: [
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
+          { left: '$', right: '$', display: false }
+        ],
         throwOnError: false
       });
     }
@@ -1599,7 +1543,6 @@
       lines.push('---', '', body, '');
       var timeText = fmtDate(now) + ' ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes());
 
-      var req;
       // Saving a title change renames the card directory: the creation
       // timestamp prefix is kept, only the slug follows the new title
       var oldDir = editing ? editingDir() : null;
@@ -1621,13 +1564,16 @@
         content: b64encode(lines.join('\n'))
       };
       if (editing && !renamed) { putBody.sha = editing.sha; }
-      req = ghApi('PUT', '/repos/' + repo + '/contents/' + encodeURI(cardPath), token, putBody);
 
-      req
+      // Figures are pushed first so the saved card never references a missing
+      // image; card.md goes last
+      uploadPendingFigures(dir, token)
+        .then(function () {
+          return ghApi('PUT', '/repos/' + repo + '/contents/' + encodeURI(cardPath), token, putBody);
+        })
         .then(checkResponse)
         .then(function () {
-          if (!editing) { return moveTempFigures(dir, token); }
-          if (renamed) {
+          if (editing && renamed) {
             return moveCardFigures(oldDir, dir, token).then(function () {
               return ghApi('DELETE', '/repos/' + repo + '/contents/' + encodeURI(editing.path), token, {
                 message: 'Remove old card: ' + title,
