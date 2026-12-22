@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-22 11:05:34 +0800"
+updated: "2026-12-22 11:22:33 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -88,15 +88,185 @@ def mha_prefill(Q, K, V):
 - **训练 / prefill** 为 $2HN(d_k+d_v)$ FLOPs。显式保存全量分数或概率矩阵 各需 $HT^2$ 个元素。若 $d_k=d_v=d$，四个线性投影另需约 $8TDHd$ FLOPs，短序列时这部分不能忽略。
 - **Decode** 每步为 $2HL(d_k+d_v)$ FLOPs，KV cache 为 $bLH(d_k+d_v)$ bytes。BF16 下，decode 的算术强度 (每读取 1 byte 数据，能进行多少次浮点运算) 为 $2HL(d_k+d_v) / bLH(d_k+d_v) = 2/b$ = 1 FLOP/byte。长上下文、小 batch 时，应优先检查显存带宽利用率。
 
-**为什么 FlashAttention 能省训练显存，decode 仍要读完整 KV？** 对固定的一行 query，分块遍历 K/V。设已处理部分的最大分数、指数和、未归一化输出分别是 $m,\ell,u$，新块的分数为 $s$、对应 value 为 $V_B$。把旧结果和新块统一到同一个最大值下即可合并：
+## 1.3. FlashAttention（2022.05）
+
+**核心思路**　把 $QK^\top$、softmax 和对 $V$ 的加权求和放进同一个 GPU kernel。每次只算一小块分数，立即用它更新输出，随后复用这块片上空间。整个过程中，无需把完整的注意力矩阵写回显存。
+
+先看一个 head，省略 batch 和 head 维。设序列长为 $T$，每个 query、key 的维度为 $d_k$，value 的维度为 $d_v$。分别用 $S$、$P$、$O$ 表示带因果掩码 $M$ 的分数、归一化概率和输出。
 
 $$
-m'=\max(m,\max s),\quad a=e^{m-m'},\quad
-\ell'=a\ell+\sum_j e^{s_j-m'},\quad
-u'=a u+\sum_j e^{s_j-m'}V_{B,j}.
+S=\frac{QK^\top}{\sqrt{d_k}}+M,\qquad
+P=\operatorname{softmax}_{\mathrm{row}}(S),\qquad
+O=PV.
 $$
 
-从 $(-\infty,0,0)$ 开始，跳过全被 mask 的块，最后输出 $u/\ell$。反向可利用保存的 log-sum-exp 和 Q/K 分块重算概率。这样不必把 $T\times T$ 的概率矩阵写回 HBM，但所有有效位置依然参与计算。FlashAttention（2022.05）优化了计算和访存方式，保留了原有的注意力分布。
+### 1.3.1. 显存开销来自哪里？
+
+假设用三个独立的 kernel 依次计算上式。第一个把 $S$ 写回 GPU 显存（HBM），第二个读入 $S$ 并写回 $P$，第三个读入 $P$ 和 $V$ 计算 $O$。对两个 $T\times T$ 的中间矩阵，各有一次完整的写和读。
+
+![图 1a. 三个独立 kernel 与 FlashAttention-2 的中间结果读写对比](figures/112041-flash-io.png#0.5)
+
+以 $T=32768$、$d_k=d_v=128$、BF16 为例，单个 head 的 $Q$ 只占 $32768\times128\times2=8$ MiB，而显式存储的 $S$ 就占 $32768^2\times2=2$ GiB。若 $S$ 和 $P$ 均按完整方阵存取，仅这两者的累计读写量就是 **8 GiB**。这里算的是中间张量的逻辑读写量，峰值显存还取决于能否复用存储。
+
+FlashAttention 将当前块的分数和指数权重留在寄存器、共享内存等片上存储中。图 1a 下半部分采用 FlashAttention-2 的前向遍历顺序。固定一组 Q，依次读入各块 K/V。处理完所有可见块后，写出这一组 Q 的输出。训练时再为每行保存一个 log-sum-exp（LSE），供反向恢复概率。
+
+### 1.3.2. 一个线程块如何遍历 Q/K/V？
+
+设一个 GPU 线程块（thread block）负责 $B_r$ 行 Q，每轮加载 $B_c$ 行 K 及对应的 V。第 $i$ 个 Q 块和第 $j$ 个 K 块相乘，只产生一个 $B_r\times B_c$ 的分数块。块内每行 query 各自维护最大分数 $m$、指数和 $\ell$ 和加权和 $u$，所有行复用这一轮加载的 K/V。
+
+![图 1b. 以 8 个 token 为例，一个线程块处理 q4、q5，读取三个 KV 块并跳过未来块](figures/112130-flash-tiles.png#0.5)
+
+图 1b 中，$T=8$，$B_r=B_c=2$。只看负责 $q_4,q_5$ 的线程块。
+
+- **块 A、B** 覆盖位置 0 到 3。两个 query 都能看到这四个位置，整块参与计算。
+- **块 C** 覆盖位置 4、5。$q_4$ 不能看 $k_5$，将这一项设为 $-\infty$。$q_5$ 可以看两项。即使共用一块 K/V，两行的有效范围也不同。
+- **位置 6、7** 对这两个 query 都不可见，可直接跳过整个块。其他 query 块是否读取它，由各自的行号决定。
+
+真正的难点在于，算完块 A 时还不知道后面的分数，因而不知道整行 softmax 的分母。要在丢弃 A 之前用它更新输出，需要把归一化推迟到最后。
+
+### 1.3.3. Online softmax 如何合并不同块？
+
+固定一行 query，记位置 $j$ 的分数和 value 为 $s_j,v_j$。对已处理的位置集合 $\mathcal J$，只保留三个量：
+
+$$
+m=\max_{j\in\mathcal J}s_j,\qquad
+\ell=\sum_{j\in\mathcal J}e^{s_j-m},\qquad
+u=\sum_{j\in\mathcal J}e^{s_j-m}v_j.
+$$
+
+$m$ 是当前最大分数，$\ell$ 是减去最大值后的指数和，$u$ 是尚未归一化的加权和。前两者是标量，$u$ 是 $d_v$ 维向量。若序列此时结束，这一行的输出就是 $u/\ell$。
+
+读入新块 $B$ 后，令 $m'=\max(m,\max_{j\in B}s_j)$。若最大值变大，所有历史项都应改用 $m'$ 计算。关键是**每一项需要乘的系数相同**：
+
+$$
+e^{s_j-m'}=e^{s_j-m}\underbrace{e^{m-m'}}_{a}.
+$$
+
+因此，无需重新读取历史分数或 value。把旧分母和旧加权和同时乘以 $a$，再加上新块的贡献即可。
+
+$$
+\begin{aligned}
+\ell' &= a\ell+\sum_{j\in B}e^{s_j-m'},\\
+u' &= au+\sum_{j\in B}e^{s_j-m'}v_j.
+\end{aligned}
+$$
+
+如果新块没有更大的分数，$a=1$，直接累加。若最大值变大，$0<a<1$，旧贡献按相同比例缩小。只缩放分母或只缩放分子都会改变结果。
+
+**手算图 1 中的 $q_4$。** 沿用 5 个可见分数 $(0,\ln 2,\ln 4,0,\ln 2)$。为了便于计算，只取每个 value 的同一个分量，依次为 $(2,4,8,2,6)$。每次读两个位置。
+
+![图 1c. q4 的三轮更新，第二轮出现新最大值，两项旧状态都乘以二分之一](figures/112206-flash-online.png#0.5)
+
+1. **块 A** 的最大值是 $\ln 2$，指数权重为 $(0.5,1)$。所以 $\ell=1.5$，$u=0.5\times2+1\times4=5$。
+2. **块 B** 将最大值提高到 $\ln 4$，旧贡献要乘 $a=e^{\ln 2-\ln 4}=0.5$。新块的指数权重为 $(1,0.25)$，更新后 $\ell=0.5\times1.5+1.25=2$，$u=0.5\times5+8+0.25\times2=11$。
+3. **块 C** 只有位置 4 有效。最大值不变，新增权重为 $0.5$，所以 $\ell=2.5$，$u=11+0.5\times6=14$。最终输出为 $14/2.5=5.6$。
+
+直接用图 1 的整行概率计算，结果也是 $0.1\times2+0.2\times4+0.4\times8+0.1\times2+0.2\times6=5.6$。分块改变了求和顺序，在实数运算下结果相同，浮点运算下可能有舍入差异。
+
+### 1.3.4. 前向伪代码
+
+与 1.1 节的 `attend_one_head` 对照，输入仍是一个 query 和可见前缀。区别在于每轮只保留一个块的分数。`running_max`、`denom`、`numerator` 分别对应 $m,\ell,u$。这里沿用前文的 NumPy，实际 GPU kernel 会并行处理多行。
+
+```python
+def flash_one_row(query, keys, values, block_size):
+    # keys 和 values 已截到可见前缀，至少包含当前 token
+    scale = 1 / np.sqrt(len(query))
+    running_max = -np.inf
+    denom = 0.0
+    numerator = np.zeros(values.shape[1], dtype=np.float32)
+
+    for start in range(0, len(keys), block_size):
+        end = start + block_size
+        scores = (keys[start:end] @ query) * scale
+
+        # 1. 统一新旧两块的指数基准
+        new_max = max(running_max, scores.max())
+        rescale = np.exp(running_max - new_max)
+        weights = np.exp(scores - new_max)   # 此时还没有归一化
+
+        # 2. 缩放历史贡献，再累加当前块
+        denom = rescale * denom + weights.sum()
+        numerator = rescale * numerator + weights @ values[start:end]
+        running_max = new_max
+
+    # 3. 整行只在最后归一化一次
+    output = numerator / denom
+    lse = running_max + np.log(denom)
+    return output, lse
+```
+
+第一次循环中，旧最大值为 $-\infty$，因此 `rescale` 为 0。最后一块若不足 `block_size`，切片自动在可见前缀末尾截断。若实现保留了完整的二维块，则要在求最大值前施加掩码，并跳过对该行完全不可见的块，避免计算 $-\infty-(-\infty)$。
+
+可以直接复现图 1c。令 query 只有一个分量且等于 1，取 key 为目标分数，点积就会得到图中的分数。这里用一维向量仅为方便手算。
+
+```python
+query = np.array([1.0])
+keys = np.log([1., 2., 4., 1., 2.]).reshape(5, 1)
+values = np.array([2., 4., 8., 2., 6.]).reshape(5, 1)
+out, lse = flash_one_row(query, keys, values, block_size=2)
+# out[0] = 5.6，lse = ln(10)
+```
+
+### 1.3.5. 反向没有保存 P，如何计算梯度？
+
+训练时保留 Q、K、V、输出 $O$ 及每行的 $\mathrm{LSE}_i$。这里 $i$ 表示 query 的行号。由前向维护的状态可得
+
+$$
+\mathrm{LSE}_i=m_i+\log\ell_i=\log\sum_j e^{S_{ij}},\qquad
+P_{ij}=e^{S_{ij}-\mathrm{LSE}_i}.
+$$
+
+反向重新计算当前块的 $QK^\top$，使用与前向相同的缩放和掩码，减去已保存的**整行** LSE，再取指数，就能恢复该块的全局概率。若直接对块内分数做 softmax，得到的概率只在块内归一化，会改变梯度。
+
+下面省略 dropout，用 $dO$ 表示上游传入的输出梯度。由 $O=PV$ 得 $dV=P^\top dO$、$dP=dO\,V^\top$。softmax 反向需要每一行的加权和 $D_i$。利用前向输出，可以提前算好这个标量：
+
+$$
+D_i=\sum_j P_{ij}\,dP_{ij}
+=\sum_j P_{ij}(dO_i\cdot v_j)
+=dO_i\cdot O_i.
+$$
+
+这样就不必为了求 $D_i$ 再扫一遍所有位置。每个块恢复出 $P_{ij}$ 后，立即计算 $dS_{ij}=P_{ij}(dP_{ij}-D_i)$，再累加到对应的梯度块。以下用 $I,J$ 分别表示当前 query 和 key 的行切片。为方便对照图 1b，行块和列块取相同大小，按前向顺序遍历。示例使用 FP32 输入，`lse` 是将各行 `flash_one_row` 返回的 LSE 依次堆叠得到的一维数组。
+
+```python
+def flash_backward(Q, K, V, O, lse, dO, block_size):
+    # 一个 head，Q/K: [T, dk]，V/O/dO: [T, dv]，lse: [T]
+    T, dk = Q.shape
+    scale = 1 / np.sqrt(dk)
+    D = (dO * O).sum(axis=1)                 # 每个 query 一项
+    dQ = np.zeros_like(Q)
+    dK = np.zeros_like(K)
+    dV = np.zeros_like(V)
+
+    for i in range(0, T, block_size):
+        I = slice(i, min(i + block_size, T))
+        for j in range(0, i + 1, block_size):  # 跳过对角线右侧的块
+            J = slice(j, min(j + block_size, T))
+            scores = (Q[I] @ K[J].T) * scale
+            if i == j:                       # 只对对角块做因果掩码
+                future = np.triu_indices(len(scores), k=1)
+                scores[future] = -np.inf
+
+            # [:, None] 把每行一个标量变成列向量，沿列广播
+            prob = np.exp(scores - lse[I, None])
+            dV[J] += prob.T @ dO[I]
+            dP_block = dO[I] @ V[J].T
+            dS_block = prob * (dP_block - D[I, None])
+            dQ[I] += (dS_block @ K[J]) * scale
+            dK[J] += (dS_block.T @ Q[I]) * scale
+
+    return dQ, dK, dV
+```
+
+同一个 Q 块会从多个 K/V 块收到 $dQ$，同一个 K/V 块也会从多个 Q 块收到 $dK,dV$，因此这里用 `+=`。实际并行实现还要安排好不同线程块之间的梯度规约。
+
+### 1.3.6. 性能分析
+
+- **训练**　固定 head 维度时，有效位置对仍为 $T(T+1)/2$，核心计算量仍是 $O(T^2)$。额外保存的归一化统计量只有每头 $T$ 个标量。32K 长度下，一头的 FP32 LSE 仅占 128 KiB。反向增加了重算分数的 FLOPs，但省去了完整概率矩阵的存取。
+- **Prefill**　同一块 K/V 可供多行 query 复用。粗略地说，若一块 K/V 供 $B_r$ 行完整使用，且每个元素占 $b$ bytes，仅相对本次 K/V 加载的算术强度约为 $2B_r/b$ FLOPs/byte。不同线程块仍可能重复加载 K/V，块大小也受寄存器和共享内存容量限制。
+- **单 token decode**　每个 head 只有一行新 query，无法像 prefill 一样跨 query 行复用 K/V。第 1.2 节中 BF16 MHA 的估算仍为 $2/2=1$ FLOP/byte。分块可以减少中间结果读写，但 dense attention 仍要访问全部可见 K/V，也不会缩小常驻 KV cache。
+
+**不同版本的优化重点。** FlashAttention 通过分块、算子融合和反向重算减少 HBM 读写。FlashAttention-2 将前向工作分给不同的 Q 块，让多个线程块可以同时处理一个 head，并把输出归一化推迟到最后。FlashAttention-3 进一步利用 Hopper 的异步数据搬运和矩阵乘法，让数据加载、矩阵乘与 softmax 尽量重叠。
 
 # 2. MQA (Multi-Query Attention) · 2019.11
 
