@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-21 13:56:24 +0800"
+updated: "2026-12-22 11:05:34 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -86,7 +86,7 @@ def mha_prefill(Q, K, V):
 按一次乘加计 2 FLOPs，每个 head 对一对 (query, key) 需要约 $2d_k$ FLOPs 打分和 $2d_v$ FLOPs 累加 value。长度为 $T$ 的因果序列共有 $N=1+2+\cdots+T=T(T+1)/2$ 个有效位置对。设每个缓存元素占 $b$ bytes。
 
 - **训练 / prefill** 为 $2HN(d_k+d_v)$ FLOPs。显式保存全量分数或概率矩阵 各需 $HT^2$ 个元素。若 $d_k=d_v=d$，四个线性投影另需约 $8TDHd$ FLOPs，短序列时这部分不能忽略。
-- **Decode** 每步为 $2HL(d_k+d_v)$ FLOPs，KV cache 为 $bLH(d_k+d_v)$ bytes。BF16 下，仅相对 KV 读取的算术强度为 $2/b=1$ FLOP/byte。长上下文、小 batch 时，应优先检查显存带宽利用率。
+- **Decode** 每步为 $2HL(d_k+d_v)$ FLOPs，KV cache 为 $bLH(d_k+d_v)$ bytes。BF16 下，decode 的算术强度 (每读取 1 byte 数据，能进行多少次浮点运算) 为 $2HL(d_k+d_v) / bLH(d_k+d_v) = 2/b$ = 1 FLOP/byte。长上下文、小 batch 时，应优先检查显存带宽利用率。
 
 **为什么 FlashAttention 能省训练显存，decode 仍要读完整 KV？** 对固定的一行 query，分块遍历 K/V。设已处理部分的最大分数、指数和、未归一化输出分别是 $m,\ell,u$，新块的分数为 $s$、对应 value 为 $V_B$。把旧结果和新块统一到同一个最大值下即可合并：
 
