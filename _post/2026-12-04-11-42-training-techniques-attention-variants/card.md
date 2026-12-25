@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-25 14:14:23 +0800"
+updated: "2026-12-25 14:22:14 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -286,9 +286,7 @@ def flash_backward(Q, K, V, O, lse, dO, block_size):
 
 ![图 2. 当前 token 的 4 个 query heads 共享 3 个位置的 K/V。每行显示一个 head 的注意力权重及其输出](figures/141347-mqa.png#0.5)
 
-**注意力权重（attention weights）** 是各个 value 在输出中的加权系数。每个 head 用自己的 query 与 3 个 key 分别做点积，将分数缩放后沿位置维做 softmax，得到一行和为 1 的权重。
-
-以第一行为例，Head 0 的权重为 $(0.7,0.2,0.1)$，输出为 $0.7v_0+0.2v_1+0.1v_2$。再看同一列，位置 0 的 $v_0$ 在 Head 0 中乘以 $0.7$，在 Head 1 中只乘以 $0.2$。两个 head 读取的是同一个向量，给它的权重却不同。
+图中，每个 head 用自己的 query 与 3 个 key 分别做点积，将分数缩放后沿位置维做 softmax，得到一行和为 1 的注意力权重 (attention weights)。以第一行为例，Head 0 的权重为 $(0.7,0.2,0.1)$，输出为 $0.7v_0+0.2v_1+0.1v_2$。再看同一列，位置 0 的 $v_0$ 在 Head 0 中乘以 $0.7$，在 Head 1 中只乘以 $0.2$。两个 head 读取的是同一个向量，给它的权重却不同。
 
 ### 2.1. 共享 K/V 的实现
 
