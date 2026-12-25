@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-25 14:22:14 +0800"
+updated: "2026-12-25 14:30:11 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -296,9 +296,9 @@ def flash_backward(Q, K, V, O, lse, dO, block_size):
 def mqa_step(q, keys, values):
     # q: [H, dk]    keys: [L, dk]    values: [L, dv]
     outputs = []
-    for query in q:
-        # 只有 query 随 head 变化
-        outputs.append(attend_one_head(query, keys, values))
+    for h in range(len(q)):
+        # 每个 head 使用自己的 q[h]，共享同一份 keys 和 values
+        outputs.append(attend_one_head(q[h], keys, values))
     return np.stack(outputs)               # [H, dv]
 ```
 
