@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-25 12:46:26 +0800"
+updated: "2026-12-25 12:50:24 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -266,7 +266,15 @@ def flash_backward(Q, K, V, O, lse, dO, block_size):
 - **Prefill**　同一块 K/V 可供多行 query 复用。粗略地说，若一块 K/V 供 $B_r$ 行完整使用，且每个元素占 $b$ bytes，仅相对本次 K/V 加载的算术强度约为 $2B_r/b$ FLOPs/byte。不同线程块仍可能重复加载 K/V，块大小也受寄存器和共享内存容量限制。
 - **单 token decode**　每个 head 只有一行新 query，无法像 prefill 一样跨 query 行复用 K/V。第 1.2 节中 BF16 MHA 的估算仍为 $2/2=1$ FLOP/byte。分块可以减少中间结果读写，但 dense attention 仍要访问全部可见 K/V，也不会缩小常驻 KV cache。
 
-**不同 FA 版本的优化重点。** **FlashAttention** 通过分块、算子融合和反向重算减少 HBM 读写。**FlashAttention-2**（FA2）在前向时**将同一 head 的不同 Q 块（即不同 Q 行）分给多个线程块并行处理**，让小 batch 的长序列也能充分利用 GPU。在线程块内，各 warp 共享 K/V，分别负责不同的 Q 行。每个 warp 都能独立累加对应的输出行，无需跨 warp 合并部分结果。每行输出只在遍历完所有可见的 K/V 块后归一化一次。**FlashAttention-3**（FA3）利用 **Hopper 的异步指令重叠访存与计算**。生产者 warp 通过 TMA 预取下一块 K/V 时，消费者 warpgroup 通过 WGMMA 对当前块做矩阵乘。两个消费者 warpgroup 还可以交替分工，一组计算 softmax 时，另一组继续在 Tensor Core 上做矩阵乘，减少 Tensor Core 的空闲时间。
+### 1.3.7. 不同 FA 版本的核心优化
+
+如下图 1d. 所示，FA/FA2/FA3 各自的核心优化分别为：
+
+ - **FlashAttention** 通过分块、算子融合和反向重算减少 HBM 读写。
+
+ - **FlashAttention-2**（FA2）在前向时**将同一 head 的不同 Q 块（即不同 Q 行）分给多个线程块并行处理**，让小 batch 的长序列也能充分利用 GPU。在线程块内，各 warp 共享 K/V，分别负责不同的 Q 行。每个 warp 都能独立累加对应的输出行，无需跨 warp 合并部分结果。每行输出只在遍历完所有可见的 K/V 块后归一化一次。
+
+ - **FlashAttention-3**（FA3）利用 **Hopper 的异步指令重叠访存与计算**。生产者 warp 通过 TMA 预取下一块 K/V 时，消费者 warpgroup 通过 WGMMA 对当前块做矩阵乘。两个消费者 warpgroup 还可以交替分工，一组计算 softmax 时，另一组继续在 Tensor Core 上做矩阵乘，减少 Tensor Core 的空闲时间。
 
 ![图 1d. FA1 分块减少显存读写，FA2 按 Q 行并行计算，FA3 重叠数据预取、矩阵乘与 softmax](figures/124605-flash-versions.png#0.5)
 
