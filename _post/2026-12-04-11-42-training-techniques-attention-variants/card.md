@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-25 12:50:24 +0800"
+updated: "2026-12-25 14:14:23 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -280,15 +280,19 @@ def flash_backward(Q, K, V, O, lse, dO, block_size):
 
 # 2. MQA (Multi-Query Attention) · 2019.11
 
-**核心思路**　保留 $H$ 个不同的 query heads，让它们共享同一份 K/V。每个新 token 只需写入一对 key 和 value。每个 head 仍然用自己的 query 打分，因此可以关注不同的位置。
+**核心思路**　MQA 保留 $H$ 个 query heads，让它们共享 1 个 KV head。每处理一个新 token，只需在缓存中追加一对 key 和 value。各个 head 仍用自己的 query 计算注意力权重。
 
-![图 2. 四个 query heads 读取同一份 KV 缓存，对三个位置分别计算权重](figures/134957-mqa.png#0.5)
+图 2 展示处理第 3 个 token（位置 2）时的一步 decode。**按行看，Head 0 到 Head 3 的 query 都来自同一个 token**，由它的 hidden state 分别经过 4 组投影得到。**按列看，位置 0、1、2 对应 3 个不同的 token**，每列上方的 $(k_j,v_j)$ 是位置 $j$ 的 key 和 value，供 4 个 head 共同读取。
 
-以图 2 为例，Q0 和 Q1 读取的三个 value 完全相同。Q0 给第一个位置的权重为 0.7，Q1 给第二个位置的权重为 0.6，得到的加权和通常不同。
+![图 2. 当前 token 的 4 个 query heads 共享 3 个位置的 K/V。每行显示一个 head 的注意力权重及其输出](figures/141347-mqa.png#0.5)
 
-## 2.1. 共享 K/V 的实现
+**注意力权重（attention weights）** 是各个 value 在输出中的加权系数。每个 head 用自己的 query 与 3 个 key 分别做点积，将分数缩放后沿位置维做 softmax，得到一行和为 1 的权重。
 
-设当前可见长度为 $L$，每头的 query 和 key 维度为 $d_k$，value 维度为 $d_v$。把当前 token 写入缓存后，直接将同一组 `keys` 和 `values` 交给第 1 节的单头函数。
+以第一行为例，Head 0 的权重为 $(0.7,0.2,0.1)$，输出为 $0.7v_0+0.2v_1+0.1v_2$。再看同一列，位置 0 的 $v_0$ 在 Head 0 中乘以 $0.7$，在 Head 1 中只乘以 $0.2$。两个 head 读取的是同一个向量，给它的权重却不同。
+
+### 2.1. 共享 K/V 的实现
+
+设当前可见的 token 数为 $L$，query 和 key 的维度为 $d_k$，value 的维度为 $d_v$。代码中，`q[h]` 表示当前 token 在第 `h` 个 head 上的 query，`keys[j]` 和 `values[j]` 表示位置 `j` 的共享 K/V。图 2 中 $H=4$、$L=3$，循环执行 4 次，每次都读取相同的 3 对 K/V。
 
 ```python
 def mqa_step(q, keys, values):
@@ -300,7 +304,7 @@ def mqa_step(q, keys, values):
     return np.stack(outputs)               # [H, dv]
 ```
 
-## 2.2. 性能分析
+### 2.2. 性能分析
 
 设每个缓存元素占 $b$ bytes。KV cache 从 MHA 的 $bLH(d_k+d_v)$ 降为 $bL(d_k+d_v)$。K/V 投影的计算量同样降为原来的 $1/H$。但每个 head 仍需访问全部 $L$ 个位置，单步打分和加权求和仍需约 $2HL(d_k+d_v)$ FLOPs。只有在多个 heads 复用读入的 K/V 时，缓存缩减才能充分转化为带宽收益。
 
