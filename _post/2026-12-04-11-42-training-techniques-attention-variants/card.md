@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 17:53:40 +0800"
+updated: "2026-12-27 18:43:33 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -396,7 +396,7 @@ def gqa_step(q, keys, values):
 
 **核心思路**　MLA 让每个 head 保留自己的 query、key 和 value，同时压缩推理时的 KV cache。以单步 decode 为例，当前位置 $t$ 的输入向量（hidden state）$x_t$ 经过两条独立的投影路径。**Q 分支生成当前步的 query，KV 分支生成需要留给后续 token 的缓存。**
 
-### 5.1. 从 hidden state 到 Q、K、V
+## 5.1. 从 hidden state 到 Q、K、V
 
 采用行向量记法。下标 $h$ 表示 head 编号，$t$ 表示当前 token 的位置，$s$ 表示任一可见位置（含当前）。上标 $C$ 表示内容分量，$R$ 表示应用了 RoPE 的位置分量。
 
@@ -433,7 +433,7 @@ q_h k_{s,h}^\top
 = q_h^C(k_{s,h}^C)^\top + q_h^R(k_s^R)^\top.
 $$
 
-### 5.2. 通过矩阵结合律吸收升维矩阵 (Weight Absorption)
+## 5.2. 通过矩阵结合律吸收升维矩阵 (Weight Absorption)
 
 设可见前缀长为 $L=t+1$。把各位置的 $c_s$ 和 $k_s^R$ 按行堆叠，得到共享缓存 $C\in\mathbb R^{L\times r}$ 和 $K^R\in\mathbb R^{L\times d_p}$。直接展开时，每个 head 都要为 $L$ 个位置生成内容 key 和 value：
 
@@ -464,7 +464,7 @@ $$
 
 **为什么要解耦 RoPE？** 记 $R_t$、$R_s$ 分别为 query 位置 $t$、key 位置 $s$ 的旋转矩阵。若给展开后的内容 query 和 key 都做 RoPE，打分中会出现 $q_h^C R_t R_s^\top (U_h^K)^\top c_s^\top$。中间的 $R_s$ 随 key 位置变化，无法预先算出一个对所有 $s$ 通用的吸收后 query。将位置相关部分单独拿出来，content 分支就能复用同一个变换结果。
 
-### 5.3. 伪代码实现
+## 5.3. 伪代码实现
 
 下面用伪代码展示 DeepSeek-V3 的 `MLA.forward` 在启用低秩 Q 投影时如何生成当前 query、更新共享 KV 缓存。以单个 token 为例，`q_down`、`q_up` 和 `kv_down` 是线性层，`q_norm` 和 `kv_norm` 是各自的 RMSNorm，`rope(x, t)` 按位置 $t$ 旋转向量。用 `C` 和 `pos_keys` 分别表示预分配的 KV latent 和位置 key 缓存。
 
@@ -518,7 +518,7 @@ def mla_absorbed(q_content, q_pos, C, pos_keys, U_key, U_value):
 
 注意 `scale` 沿用吸收前的维度 $d_c+d_p$，即使现在实际计算点积的维度为 $r+d_p$。这里忽略 YaRN 等额外的缩放。两条路径在实数算术下等价，低精度计算可能因运算顺序不同产生舍入误差。
 
-### 5.4. 性能分析
+## 5.4. 性能分析
 
 沿用图 5 的配置，$H=128$，$r=512$，$d_c=d_v=128$，$d_p=64$。FLOPs 按单个 head 计算。显存读写按单层、单步 decode 估算，前缀长 $L=32768$，BF16 每个元素占 $b=2$ bytes。假设位置 key 跨头共享，每份缓存只读一次。
 
