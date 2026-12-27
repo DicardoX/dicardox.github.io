@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 17:25:33 +0800"
+updated: "2026-12-27 17:28:32 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -720,7 +720,7 @@ o_t &= S_t^\top q_t.
 \end{aligned}
 $$
 
-![图 8. 二维 KDA 状态的逐通道衰减和秩一修正](figures/172210-kda.png)
+![图 8. 二维 KDA 状态的逐通道衰减和秩一修正](figures/172210-kda.png#0.5)
 
 图 8 中取 $\alpha_t=(0.5,1)^\top$。由于 $k_t=(1,0)^\top$，残差只写入第一行。若下一次用 $(0,1)^\top$ 查询此时的状态，KDA 能读出完整的 $(2,4)$，而图 7 中的 Gated DeltaNet 只能读出 $(1,2)$。
 
