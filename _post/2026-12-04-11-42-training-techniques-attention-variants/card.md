@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 11:37:07 +0800"
+updated: "2026-12-27 15:01:41 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -520,15 +520,15 @@ def mla_absorbed(q_content, q_pos, C, pos_keys, U_key, U_value):
 
 ### 5.4. 性能分析
 
-| 路径     | 每个 head、每个有效位置对的 FLOPs | 额外计算                                          |
-| -------- | --------------------------------: | ------------------------------------------------- |
-| 展开 K/V |                  $2(d_c+d_p+d_v)$ | 每个 key 位置升维一次，可供多个 query 复用        |
-| 吸收投影 |                       $2(2r+d_p)$ | 每个 query、每头另做约 $2r(d_c+d_v)$ FLOPs 的变换 |
+沿用图 5 的配置，$H=128$，$r=512$，$d_c=d_v=128$，$d_p=64$。FLOPs 按单个 head 计算。显存读写按单层、单步 decode 估算，前缀长 $L=32768$，BF16 每个元素占 $b=2$ bytes。假设位置 key 跨头共享，每份缓存只读一次。
 
-以 $r=512,d_c=d_v=128,d_p=64$ 为例，每对的核心计算量从 640 增至 2176 FLOPs，恰为 3.4 倍。另一方面，吸收路径每个 token 只常驻 $512+64=576$ 个元素，和 head 数无关。
+| 路径     | 每个有效位置对的核心 FLOPs | 额外投影 FLOPs                    | KV 显存读写（全部 heads）                                    |
+| -------- | -------------------------: | --------------------------------- | ------------------------------------------------------------ |
+| 展开 K/V |       $2(d_c+d_p+d_v)=640$ | 每个 KV 位置 $2r(d_c+d_v)=262144$ | 读展开缓存 $bL[H(d_c+d_v)+d_p]/2^{20}=2052$ MiB，写 $b[H(d_c+d_v)+d_p]=65664$ bytes |
+| 吸收投影 |           $2(2r+d_p)=2176$ | 每个 query $2r(d_c+d_v)=262144$   | 读压缩缓存 $bL(r+d_p)/2^{20}=36$ MiB，写 $b(r+d_p)=1152$ bytes |
 
-- **训练 / prefill** 有很多 query 可以复用已展开的 K/V。显式升维后用较小的 head dim 做 attention，常能减少核心矩阵乘开销。推理 prefill 仍可只把压缩表示留给后续 decode。
-- **Decode** 只有一个新 query 时，吸收路径避免重新展开整个前缀，便于多个 heads 复用同一份 latent。收益取决于 kernel 能否复用加载的数据，以及增大的点积维度是否让计算成为瓶颈。
+- **训练 / prefill**　多行 query 可复用展开的 K/V，通常先展开，每对的核心 FLOPs 为吸收路径的 $640/2176\approx29.4\%$。Prefill 结束后仍可只保留压缩缓存。
+- **Decode**　每头只有一行新 query，通常用权重吸收直接读取压缩缓存，避免每步重新展开整个前缀。理想 KV 读写量为常驻展开 K/V 时的 $(r+d_p)/[H(d_c+d_v)+d_p]=1/57$。
 
 # 6. DSA (DeepSeek Sparse Attention) · 2025.09
 
