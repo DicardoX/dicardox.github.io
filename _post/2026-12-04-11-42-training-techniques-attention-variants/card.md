@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-25 14:50:21 +0800"
+updated: "2026-12-27 11:37:07 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -394,22 +394,57 @@ def gqa_step(q, keys, values):
 
 # 5. MLA (Multi-Head Latent Attention) · 2024.05
 
-**核心思路**　每个位置 $s$ 只缓存两部分数据。一部分是由 hidden state 联合下投影得到的 $r$ 维压缩向量 $c_s$（KV latent），另一部分是做过 RoPE 的 $d_p$ 维位置 key $k_s^R$。全部 $H$ 个 heads 共享这两部分，但每头都有自己的升维矩阵，用来恢复 content key 和 value。
+**核心思路**　MLA 让每个 head 保留自己的 query、key 和 value，同时压缩推理时的 KV cache。以单步 decode 为例，当前位置 $t$ 的输入向量（hidden state）$x_t$ 经过两条独立的投影路径。**Q 分支生成当前步的 query，KV 分支生成需要留给后续 token 的缓存。**
 
-设当前可见的前缀长度为 $L$。若每步都把 $L$ 个 latent 还原成 $L\times H$ 份 K/V，就会引入大量临时读写。如何直接在压缩表示上做 attention？
+### 5.1. 从 hidden state 到 Q、K、V
 
-## 5.1. 通过矩阵结合律吸收升维矩阵 (Weight Absorption)
+采用行向量记法。下标 $h$ 表示 head 编号，$t$ 表示当前 token 的位置，$s$ 表示任一可见位置（含当前）。上标 $C$ 表示内容分量，$R$ 表示应用了 RoPE 的位置分量。
 
-采用行向量记法。把 $L$ 个 latent 按行堆叠成 $C\in\mathbb R^{L\times r}$，位置 key 堆叠成 $K^R\in\mathbb R^{L\times d_p}$。第 $h$ 个 head 用 $U_h^K$ 和 $U_h^V$ 分别将 latent 升维成 $d_c$ 维的内容 key 和 $d_v$ 维的 value。
+![图 5. 从当前 token 的输入向量出发，Q 分支生成各 head 的 query，KV 分支写入共享缓存。底部展示吸收投影后的打分和聚合](figures/113604-mla.png#0.5)
+
+**Q 分支。** 以 DeepSeek-V2 的维度配置为例，归一化步骤沿用 DeepSeek-V3 的参考实现。先把 $x_t$ 下投影并归一化，得到所有 $H$ 个 heads 共用的中间向量 $c_t^Q$（Q latent）。第 $h$ 个 head 再用自己的两组投影权重 $U_h^{QC}$ 和 $U_h^{QR}$ 生成 query 的两部分：
+
+$$
+c_t^Q=\operatorname{RMSNorm}(x_t W^{DQ}),\qquad
+q_h^C=c_t^Q U_h^{QC},\qquad
+q_h^R=\operatorname{RoPE}_t(c_t^Q U_h^{QR}).
+$$
+
+这里 $W^{DQ}$ 是 Q 的下投影矩阵。图 5 中，5120 维的 $x_t$ 先压缩到 1536 维，再为每个 head 生成 $d_c=128$ 维的内容 query 和 $d_p=64$ 维的位置 query。两者拼接成 192 维的 $q_h=[q_h^C,q_h^R]$。只有后 64 维做 RoPE。实现中可以一次投影出全部 heads 的结果，再按 head 和特征维拆分。
+
+**KV 分支。** 每个位置 $s$ 在到达时，用另一组权重 $W^{DKV}$ 和 $W^{KR}$ 从 $x_s$ 生成 KV latent $c_s$ 和共享位置 key $k_s^R$：
+
+$$
+c_s=\operatorname{RMSNorm}(x_s W^{DKV}),\qquad
+k_s^R=\operatorname{RoPE}_s(x_s W^{KR}).
+$$
+
+采用压缩缓存时，每层每个 token 只缓存这两项，共 $r+d_p=512+64=576$ 个元素，其中 $r$ 是 KV latent 的维度。**$c_t^Q$ 只用于生成当前 query，$c_s$ 则供所有 head 恢复各自的内容 key 和 value。** 对第 $h$ 个 head，设 $U_h^K$ 和 $U_h^V$ 是它在 K、V 升维矩阵中对应的权重块，value 维度为 $d_v$，则
+
+$$
+k_{s,h}^C=c_s U_h^K,\qquad v_{s,h}=c_s U_h^V,\qquad
+k_{s,h}=[k_{s,h}^C,k_s^R].
+$$
+
+把 query 和 key 的拼接向量做点积，就能看出两条分支怎样配合。内容与内容匹配，位置与位置匹配，两项相加后再统一缩放、做 softmax：
+
+$$
+q_h k_{s,h}^\top
+= q_h^C(k_{s,h}^C)^\top + q_h^R(k_s^R)^\top.
+$$
+
+### 5.2. 通过矩阵结合律吸收升维矩阵 (Weight Absorption)
+
+设可见前缀长为 $L=t+1$。把各位置的 $c_s$ 和 $k_s^R$ 按行堆叠，得到共享缓存 $C\in\mathbb R^{L\times r}$ 和 $K^R\in\mathbb R^{L\times d_p}$。直接展开时，每个 head 都要为 $L$ 个位置生成内容 key 和 value：
 
 $$
 K_h^C=CU_h^K,\quad V_h=CU_h^V,\qquad
 U_h^K\in\mathbb R^{r\times d_c},\quad U_h^V\in\mathbb R^{r\times d_v}.
 $$
 
-当前 query 分成 $d_c$ 维内容分量 $q_h^C$ 和已旋转的 $d_p$ 维位置分量 $q_h^R$。
+单步 decode 时，每个 head 只有一个新的 query。利用矩阵乘法的结合律，可以让两次投影都只作用于一个向量，省去对整个前缀的展开。
 
-**第一步，把 key 的升维移到 query 侧。** 对当前 query，只需做一次 $q_h^C(U_h^K)^\top$，得到一个 $r$ 维向量，后续直接和所有 latent 做点积：
+**第一步，把 key 的升维移到 query 侧。** 对当前 query，只需做一次 $q_h^C(U_h^K)^\top$，把 $d_c$ 维内容 query 变成 $r$ 维的 `latent_query`（图中为 $128\to512$ 维）。这样就能直接与缓存中的每一行 $c_s$ 做点积：
 
 $$
 q_h^C(K_h^C)^\top=q_h^C(CU_h^K)^\top
@@ -425,15 +460,34 @@ p_h=\operatorname{softmax}\left(
 o_h=p_h(CU_h^V)=(p_h C)U_h^V.
 $$
 
-![图 5. 一份 C 同时参与打分和 value 聚合，位置分量只参与打分](figures/135311-mla.png#0.5)
+这里 $p_h C$ 是用同一行注意力权重对 $L$ 个 latent 求出的加权和。只需对这个 $r$ 维向量做一次投影，就得到 $d_v$ 维的输出。最后拼接各 head 的输出，再做输出投影。
 
-**为什么要解耦 RoPE？** 记 $R_t$、$R_s$ 分别为 query 位置 $t$、key 位置 $s$ 的旋转矩阵。若给展开后的完整 content key 逐位置做 RoPE，打分中会出现 $q_h R_t R_s^\top (U_h^K)^\top c_s^\top$。中间的 $R_s$ 随 key 位置变化，无法预先算出一个对所有 $s$ 通用的吸收后 query。将位置相关部分单独拿出来，content 分支就能复用同一个变换结果。
+**为什么要解耦 RoPE？** 记 $R_t$、$R_s$ 分别为 query 位置 $t$、key 位置 $s$ 的旋转矩阵。若给展开后的内容 query 和 key 都做 RoPE，打分中会出现 $q_h^C R_t R_s^\top (U_h^K)^\top c_s^\top$。中间的 $R_s$ 随 key 位置变化，无法预先算出一个对所有 $s$ 通用的吸收后 query。将位置相关部分单独拿出来，content 分支就能复用同一个变换结果。
 
-## 5.2. 两条等价的计算路径
+### 5.3. 伪代码实现
 
-DeepSeek-V3 的 `inference/model.py` 中，`MLA.forward` 将下投影结果拆成两部分。`kv_cache` 保存经 RMSNorm 的 latent，`pe_cache` 保存旋转后的共享 key。Q 的低秩投影只影响当前 query 的生成，无需写入历史缓存。
+下面用伪代码展示 DeepSeek-V3 的 `MLA.forward` 在启用低秩 Q 投影时如何生成当前 query、更新共享 KV 缓存。以单个 token 为例，`q_down`、`q_up` 和 `kv_down` 是线性层，`q_norm` 和 `kv_norm` 是各自的 RMSNorm，`rope(x, t)` 按位置 $t$ 旋转向量。用 `C` 和 `pos_keys` 分别表示预分配的 KV latent 和位置 key 缓存。
 
-下面只计算一个 head。`C` 和 `pos_keys` 是共享缓存，`q_content`、`q_pos` 是当前 query 的两部分。`U_key` 和 `U_value` 是这个 head 的两张升维矩阵。先看直接展开的写法。
+```python
+def mla_project(x_t, t, C, pos_keys, H, dc, dp, q_down, q_norm, q_up,
+                kv_down, kv_norm, rope):
+    # Q 分支：先生成一个 Q latent，再一次性投影出所有 head 的 query
+    q_latent = q_norm(q_down(x_t))             # [1536]
+    q = q_up(q_latent).reshape(H, dc + dp)     # [128, 192]
+    q_content = q[:, :dc]                      # [128, 128]，不做 RoPE
+    q_pos = rope(q[:, dc:], t)                 # [128, 64]
+
+    # KV 分支：每个 token 只写一行，共享缓存没有 head 维
+    kv = kv_down(x_t)                          # [512 + 64]
+    r = C.shape[1]
+    C[t] = kv_norm(kv[:r])                     # [512]
+    pos_keys[t] = rope(kv[r:], t)              # [64]
+    return q_content, q_pos
+```
+
+注释中的形状沿用图 5 的配置。固定第 $h$ 个 head，取返回值的第 $h$ 行 `q_content[h]` 和 `q_pos[h]`，即 $q_h^C$ 和 $q_h^R$。下面两个函数都接收这个 head 的 query、可见缓存 `C[:t+1]` 和 `pos_keys[:t+1]`，以及该 head 的 `U_key` 和 `U_value`。
+
+**直接展开 K/V。**
 
 ```python
 def mla_expanded(q_content, q_pos, C, pos_keys, U_key, U_value):
@@ -464,7 +518,7 @@ def mla_absorbed(q_content, q_pos, C, pos_keys, U_key, U_value):
 
 注意 `scale` 沿用吸收前的维度 $d_c+d_p$，即使现在实际计算点积的维度为 $r+d_p$。这里忽略 YaRN 等额外的缩放。两条路径在实数算术下等价，低精度计算可能因运算顺序不同产生舍入误差。
 
-## 5.3. 性能分析
+### 5.4. 性能分析
 
 | 路径     | 每个 head、每个有效位置对的 FLOPs | 额外计算                                          |
 | -------- | --------------------------------: | ------------------------------------------------- |
