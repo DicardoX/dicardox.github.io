@@ -213,7 +213,7 @@
       if (!img.parentNode) { return; }
       var fig = document.createElement('span');
       fig.className = 'post-card__figure';
-      var w = img.style.width || '';
+      var w = img.style.width || '50%';   // default display width: 0.5x the container
       if (w) { fig.style.width = w; }
       img.style.width = w ? '100%' : '';
       img.style.maxWidth = '100%';
