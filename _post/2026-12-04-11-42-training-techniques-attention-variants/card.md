@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 15:01:41 +0800"
+updated: "2026-12-27 17:22:24 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -606,23 +606,110 @@ $$
 - **缓存容量**包含完整的 MLA cache 和所有 index keys。设主缓存每个元素占 $b$ bytes，每步理想读取量为 $Lb_I+K'b(r+d_p)$ bytes，其中 $b_I$ 是每个位置的 index key 连同量化 scale 的字节数。Top-K、非连续读取和负载不均也需要时间。
 - **实现差异**可以直接对照 DeepSeek-V3.2 的 `Indexer.forward` 和 `MLA.forward`。公开参考版先计算全量 `scores`，再通过 `scatter_` 构造 `index_mask`。它方便验证结果，但已经执行的全量矩阵乘不会被 mask 消除。要省掉这部分工作，需要在主分支计算前拿到索引，再按索引加载并计算。短序列时，连续的 dense kernel 反而可能更快。
 
-# 7. KDA (Kimi Delta Attention) · 2025.10
+## 7. Linear Attention / DeltaNet / Gated DeltaNet
 
-**核心思路**　在位置 $t$，每个 head 接收 $d_k$ 维的 query $q_t$ 和 key $k_t$，以及 $d_v$ 维的 value $v_t$。历史保存在固定大小的状态矩阵 $S_t\in\mathbb R^{d_k\times d_v}$ 中。到达一个新 token 时，先逐通道衰减历史，用当前 key 读出旧预测，再只写入预测与目标 value 之间的差值，最后用 query 读出更新后的状态。
+**核心思路**　把历史 K/V 压缩到一张固定大小的状态矩阵里。三种方法的区别在于如何处理新信息。Linear Attention 直接累加，DeltaNet 先读出已有的预测，只写入差额，Gated DeltaNet 还会在读写前衰减历史。
 
-## 7.1. 从 Linear Attention 到 Delta Rule
+以下只看一个 head。位置 $t$ 的输入经投影得到 $d_k$ 维的 query $q_t$、key $k_t$ 和 $d_v$ 维的 value $v_t$，均用列向量表示。状态 $S_t\in\mathbb R^{d_k\times d_v}$ 从全零矩阵开始更新，$o_t$ 是当前输出。
 
-这一节用列向量。用 $s$ 遍历从序列起点到 $t$ 的位置，$o_t$ 表示当前输出。先去掉 softmax 和归一化项，最简单的线性 attention 可以交换求和与点积的次序：
+### 7.1. Linear Attention · 2020.06
+
+先看不带 softmax 和归一化的点积 attention。用 $s$ 遍历所有可见位置，借助矩阵乘法的结合律，可以把与当前 query 无关的部分提前算好。
 
 $$
 o_t=\sum_{s\le t}v_s(k_s^\top q_t)
-=\left(\sum_{s\le t}k_s v_s^\top\right)^\top q_t
-=S_t^\top q_t,\qquad S_t=S_{t-1}+k_t v_t^\top.
+=\underbrace{\left(\sum_{s\le t}k_s v_s^\top\right)^\top}_{S_t^\top}q_t,
+\qquad S_t=S_{t-1}+k_t v_t^\top.
 $$
 
-若同一个单位向量 $k$ 先后对应 $v_1,v_2$，从零状态开始连续写两次，读出来的是 $v_1+v_2$。如果第二条信息是在纠正第一条，更合适的做法是先问当前状态会返回什么，再把差额写进去。
+每步只需把当前 key 和 value 的外积加到 $S$，再用 query 读一次 $S$。例如 $k_t=(1,0)^\top$ 时，外积只把 $v_t^\top$ 加到第一行。若同一个 key 先后写入两个 value，再用它查询，得到的是两者之和。
 
-令单步重构损失为 $\mathcal L(S)=\tfrac12\|S^\top k_t-v_t\|_2^2$，对 $S$ 做一步学习率为 $\beta_t$ 的梯度下降，即得到 Delta Rule。KDA 在这一步之前加入衰减。向量 $\alpha_t$ 的每个元素控制状态矩阵一行的保留比例，$\bar S_t$ 是衰减后的状态，$\hat v_t$ 是用当前 key 读出的预测值。
+原论文用非负特征映射 $\phi$ 变换 Q/K，并用权重之和归一化。此时还要维护一个累加向量 $z_t$，初值为零。
+
+$$
+S_t=S_{t-1}+\phi(k_t)v_t^\top,\qquad
+z_t=z_{t-1}+\phi(k_t),\qquad
+o_t=\frac{S_t^\top\phi(q_t)}{z_t^\top\phi(q_t)}.
+$$
+
+如果只写入同一个 key 两次，归一化后读出的是两个 value 的平均值。为了单独比较写入规则，下文的 Linear Attention 统一采用第一种无归一化形式。
+
+### 7.2. DeltaNet · 2021.02
+
+如果新 value 是对旧值的修正，直接累加就会保留过多旧信息。DeltaNet 先用 **key** 读出更新前的预测 $\hat v_t$，再按写入门 $\beta_t$ 修正预测误差，最后用 **query** 读取更新后的状态。
+
+$$
+\hat v_t=S_{t-1}^\top k_t,\qquad
+S_t=S_{t-1}+\beta_t k_t(v_t-\hat v_t)^\top,\qquad
+o_t=S_t^\top q_t.
+$$
+
+$\beta_t\in[0,1]$ 是由当前输入生成的标量。若 $\|k_t\|_2=1$，更新后用同一个 key 查询，得到
+
+$$
+S_t^\top k_t=(1-\beta_t)\hat v_t+\beta_t v_t.
+$$
+
+因此 $\beta_t=0.5$ 时只修正一半误差，$\beta_t=1$ 时旧预测被完整替换。与 $k_t$ 正交的 key 读数不变，其他 key 的读数可能受到影响。
+
+这条更新规则也称为 **Delta Rule**。它等价于对重构误差 $\tfrac12\|S^\top k_t-v_t\|_2^2$ 做一步学习率为 $\beta_t$ 的梯度下降。这里更新的是前向过程中的序列状态 $S$，模型参数保持不变。
+
+### 7.3. Gated DeltaNet · 2024.12
+
+当话题切换时，旧信息可能分布在许多 key 上。Gated DeltaNet 为每个 token 的每个 head 再生成一个标量 $\alpha_t\in[0,1]$，先让整张状态保留原来的 $\alpha_t$ 倍，再执行 Delta Rule。
+
+$$
+\bar S_t=\alpha_t S_{t-1},\qquad
+\hat v_t=\bar S_t^\top k_t,\qquad
+S_t=\bar S_t+\beta_t k_t(v_t-\hat v_t)^\top,\qquad
+o_t=S_t^\top q_t.
+$$
+
+**$\alpha_t$ 控制保留多少历史，$\beta_t$ 控制修正多少误差。** 当 $\alpha_t=1$ 时，更新退化为 DeltaNet。当 $\beta_t=0$ 时，只执行衰减。
+
+![图 7. 对同一个 key，分别累加 value、修正误差、先衰减再修正](figures/171957-linear-delta.png#0.5)
+
+图 7 中，$q_t=k_t=(1,0)^\top$，目标 $v_t=(8,3)^\top$。DeltaNet 从第一行读出 $(4,2)$，修正一半误差后得到 $(6,2.5)$。Gated DeltaNet 先把两行都减半，再从第一行读出 $(2,1)$，修正后得到 $(5,2)$。**第二行没有参与写入，却也从 $(2,4)$ 变成了 $(1,2)$**，第 8 节的 KDA 可以单独保留这一行。
+
+### 7.4. 伪代码与性能分析
+
+以下函数每次处理一个 token。`state` 的形状为 `[dk, dv]`，其余向量均为一维数组。`np.outer(key, value)` 的第 `i` 行等于 `key[i] * value`。
+
+```python
+def linear_step(query, key, value, state):
+    updated = state + np.outer(key, value)        # 直接累加
+    return query @ updated, updated
+
+def delta_step(query, key, value, beta, state):
+    prediction = key @ state                     # 写入前，用 key 预测
+    error = value - prediction
+    updated = state + np.outer(key, beta * error)
+    return query @ updated, updated              # 写入后，用 query 读取
+
+def gated_delta_step(query, key, value, alpha, beta, state):
+    decayed = alpha * state                      # 所有行共享一个衰减系数
+    return delta_step(query, key, value, beta, decayed)
+```
+
+按每个 head、每个 decode 步统计，一次乘加计 2 FLOPs。设状态元素占 $b_s$ bytes，假设 kernel 只从显存读一次旧状态、写一次新状态，忽略投影、门值生成和低阶向量运算。
+
+| 方法             | 核心计算           | 近似 FLOPs | 状态读写合计 (bytes) |
+| ---------------- | ------------------ | ---------: | -------------------: |
+| Linear Attention | 外积累加、输出     |  $4d_kd_v$ |        $2b_s d_kd_v$ |
+| DeltaNet         | 多一次 key 预测    |  $6d_kd_v$ |        $2b_s d_kd_v$ |
+| Gated DeltaNet   | 再多一次整矩阵衰减 |  $7d_kd_v$ |        $2b_s d_kd_v$ |
+
+处理长度为 $T$ 的序列，每头前向计算量为 $\Theta(Td_kd_v)$。Decode 时每头只保留 $d_kd_v$ 个状态元素，单步开销与历史长度无关。训练时可在块内并行计算、块间传递状态，仍需保存或重算中间激活。
+
+## 8. KDA (Kimi Delta Attention) · 2025.10
+
+**核心思路**　在位置 $t$，每个 head 接收 $d_k$ 维的 query $q_t$ 和 key $k_t$，以及 $d_v$ 维的 value $v_t$。历史保存在固定大小的状态矩阵 $S_t\in\mathbb R^{d_k\times d_v}$ 中。到达一个新 token 时，先逐通道衰减历史，用当前 key 读出旧预测，再只写入预测与目标 value 之间的差值，最后用 query 读出更新后的状态。
+
+### 8.1. 从整张矩阵衰减到逐行衰减
+
+沿用图 7 的例子。如果希望第一行减半，同时完整保留第二行，Gated DeltaNet 的单个标量无法满足这两个要求。KDA 将衰减门改为 $d_k$ 维向量 $\alpha_t$，第 $i$ 个分量只控制 $S_{t-1}$ 第 $i$ 行的保留比例。
+
+记 $\bar S_t$ 为衰减后的状态，$\hat v_t$ 为当前 key 读出的预测，标量 $\beta_t$ 控制误差修正比例，$o_t$ 为输出。各向量均为列向量。
 
 $$
 \begin{aligned}
@@ -633,26 +720,11 @@ o_t &= S_t^\top q_t.
 \end{aligned}
 $$
 
-这里的「梯度下降」只用于推导前向更新规则。$S$ 是当前序列的运行状态，和 optimizer 更新的模型参数分开管理。
+![图 8. 二维 KDA 状态的逐通道衰减和秩一修正](figures/172210-kda.png)
 
-![图 7. 二维 KDA 状态的逐通道衰减和秩一修正](figures/135510-kda.png#0.5)
+图 8 中取 $\alpha_t=(0.5,1)^\top$。由于 $k_t=(1,0)^\top$，残差只写入第一行。若下一次用 $(0,1)^\top$ 查询此时的状态，KDA 能读出完整的 $(2,4)$，而图 7 中的 Gated DeltaNet 只能读出 $(1,2)$。
 
-图 7 中 $k_t=(1,0)^\top$，第二行不会被本次残差更新。更一般地，若 $\|k_t\|_2=1$，则
-
-$$
-S_t^\top k_t=(1-\beta_t)\hat v_t+\beta_t v_t.
-$$
-
-因此 $\beta_t=1$ 时，沿这个 key 方向的旧预测被完整替换。若另一个 key 与它不正交，也会受到这次写入的影响。这解释了有限状态为何可能发生信息干扰。
-
-## 7.2. Gated DeltaNet 与 KDA 的区别
-
-| 方法           | 衰减系数                                | 如何写入                               |
-| -------------- | --------------------------------------- | -------------------------------------- |
-| 简单线性累加   | 无                                      | $k_t v_t^\top$                         |
-| DeltaNet       | 无                                      | 写入预测残差                           |
-| Gated DeltaNet | 每个 token、每个 head 一个标量          | 整张状态先乘同一个标量，再写入残差     |
-| KDA            | 每个 token、每个 head 一个 $d_k$ 维向量 | 不同行可保留不同比例的历史，再写入残差 |
+### 8.2. 伪代码实现
 
 Kimi Linear 中，Q/K/V 投影后经过短因果卷积和 SiLU，Q/K 再做 L2 normalization。$\alpha$ 由低秩投影和衰减函数生成，$\beta$ 由标量投影加 sigmoid 得到。
 
@@ -676,7 +748,7 @@ def kda_step(query, key, value, alpha, beta, state):
     return output, updated                 # updated 传给下一个 token
 ```
 
-代入图 7 的数值，令 query 和 key 都取第一行。两次读操作的结果分别是 `[2, 1]` 和 `[5, 2]`，中间的写入量为 `0.5 * ([8, 3] - [2, 1]) = [3, 1]`。
+代入图 8 的数值，令 query 和 key 都取第一行。两次读操作的结果分别是 `[2, 1]` 和 `[5, 2]`，中间的写入量为 `0.5 * ([8, 3] - [2, 1]) = [3, 1]`。
 
 ```python
 state = np.array([[4, 2], [2, 4]], dtype=np.float32)
@@ -689,7 +761,7 @@ output, state = kda_step(query, key, value, alpha, 0.5, state)
 
 随后对每个 head 的 `output` 做 RMSNorm，与由当前输入计算的 sigmoid 输出门逐元素相乘，再拼接并做 output projection。实际 decode 除了 $S$ 还需保存短卷积的历史。处理 packed sequences 时，两个独立样本之间要同时重置这两类状态。
 
-## 7.3. 递推如何并行训练？
+### 8.3. 递推如何并行训练？
 
 令 $I$ 为 $d_k$ 阶单位矩阵，$A_t$ 表示旧状态的变换，$B_t$ 表示新写入项。将一次更新写为 $S_t=A_tS_{t-1}+B_t$，其中
 
@@ -704,45 +776,56 @@ $$
 - **Decode** 设一个状态元素占 $b_s$ bytes，每步读写 $b_sHd_kd_v$ bytes 的状态各一次，核心更新为 $\Theta(Hd_kd_v)$。需要避免把 `decayed`、外积和 `updated` 分别写回 HBM。短上下文时，一张 FP32 状态矩阵可能比短 KV cache 更大。
 - **混合架构**中，Kimi Linear 每 3 层 KDA 配 1 层全局 MLA，后者使用 NoPE。按位置增长的缓存仍存在于全局层中。报告第 6.3 节在 1M 上下文讨论的 2.3 倍加速和考虑扩大 batch 后最高 6.3 倍的理论加速，比较口径不同，不能直接套用到单个 KDA kernel。
 
-# 8. 性能对比
+## 9. 性能对比
 
-## 8.1. 序列变长时，开销如何变化？
+### 9.1. 序列变长时，开销如何变化？
 
 训练和 prefill 看整段长度 $T$，decode 看当前可见长度 $L$。DSA 每步最多选 $K$ 个位置，实际选中 $K'=\min(K,L)$ 个。SWA 的窗口大小为 $W$，有效长度为 $W'=\min(W,L)$。
 
-计算单层单序列的容量时，$H$、$G$ 分别表示 Q、KV 的 head 数，$d_k,d_v$ 分别表示每头 Q/K、V 的维度。MLA 每个位置保存 $r$ 维 latent 和 $d_p$ 维位置 key。每个 KV 元素、每个 KDA 状态元素分别占 $b,b_s$ bytes，DSA 还需为每个位置保存 $b_I$ bytes 的索引数据。
+计算单层单序列的容量时，$H$、$G$ 分别表示 Q、KV 的 head 数，$d_k,d_v$ 分别表示每头 Q/K、V 的维度。MLA 每个位置保存 $r$ 维 latent 和 $d_p$ 维位置 key。每个 KV 元素、每个递推状态元素分别占 $b,b_s$ bytes，DSA 还需为每个位置保存 $b_I$ bytes 的索引数据。
 
-| 单层方法  | 训练 / prefill 前向           | Decode 一步                     | 常驻状态 (bytes)          |
-| --------- | ----------------------------- | ------------------------------- | ------------------------- |
-| MHA       | $O(T^2)$                      | $O(L)$                          | $bLH(d_k+d_v)$            |
-| MQA       | $O(T^2)$                      | $O(L)$                          | $bL(d_k+d_v)$             |
-| SWA + GQA | $O(TW)$                       | $O(W')$                         | $bW'G(d_k+d_v)$ 有效数据  |
-| GQA       | $O(T^2)$                      | $O(L)$                          | $bLG(d_k+d_v)$            |
-| MLA       | $O(T^2)$                      | $O(L)$                          | $bL(r+d_p)$               |
-| DSA + MLA | 主分支 $O(TK)$，索引 $O(T^2)$ | 主分支 $O(K')$，索引扫描 $O(L)$ | $L[b(r+d_p)+b_I]$         |
-| KDA       | $O(T)$                        | $O(1)$                          | $b_sHd_kd_v$ 加短卷积状态 |
+| 单层方法                                                | 训练 / prefill 前向           | Decode 一步                     | 常驻状态 (bytes)          |
+| ------------------------------------------------------- | ----------------------------- | ------------------------------- | ------------------------- |
+| MHA                                                     | $O(T^2)$                      | $O(L)$                          | $bLH(d_k+d_v)$            |
+| MQA                                                     | $O(T^2)$                      | $O(L)$                          | $bL(d_k+d_v)$             |
+| SWA + GQA                                               | $O(TW)$                       | $O(W')$                         | $bW'G(d_k+d_v)$ 有效数据  |
+| GQA                                                     | $O(T^2)$                      | $O(L)$                          | $bLG(d_k+d_v)$            |
+| MLA                                                     | $O(T^2)$                      | $O(L)$                          | $bL(r+d_p)$               |
+| DSA + MLA                                               | 主分支 $O(TK)$，索引 $O(T^2)$ | 主分支 $O(K')$，索引扫描 $O(L)$ | $L[b(r+d_p)+b_I]$         |
+| Linear Attention（无归一化）/ DeltaNet / Gated DeltaNet | $O(T)$                        | $O(1)$                          | $b_sHd_kd_v$              |
+| KDA                                                     | $O(T)$                        | $O(1)$                          | $b_sHd_kd_v$ 加短卷积状态 |
 
-## 8.2. 一个 32K decode 的例子
+### 9.2. 一个 32K decode 的例子
 
 取 $L=32768,H=128,d_k=d_v=128$。GQA 和 SWA + GQA 均用 $G=8$，后者的窗口大小为 $W=4096$。MLA 的每头内容维度 $d_c=128$，位置维度 $d_p=64$，latent 维度 $r=512$。DSA 的 indexer 有 $H_I=64$ 个 heads，每头维度 $d_I=128$，每次最多选 $K=2048$ 个位置。这些 MLA、DSA 维度取自 DeepSeek-V3.2，其他行是为对照构造的配置。统一用 BF16 KV、FP32 递推状态。indexer 每个位置存 128 个 FP8 元素和 1 个 FP32 scale，即 $b_I=132$ bytes。
 
-| 方法            | 常驻容量 (MiB) | 一步理想读取 (MiB) | 一步核心计算 (GFLOPs) |
-| --------------- | -------------: | -----------------: | --------------------: |
-| MHA             |           2048 |               2048 |                 2.147 |
-| MQA，1 KV head  |             16 |                 16 |                 2.147 |
-| SWA + GQA       |             16 |                 16 |                 0.268 |
-| GQA，8 KV heads |            128 |                128 |                 2.147 |
-| MLA，吸收投影   |             36 |                 36 |                 9.127 |
-| DSA + MLA       |         40.125 |              6.375 |                 1.107 |
-| KDA，单个递推层 |              8 |          8，另写 8 |              约 0.015 |
+| 方法                         | 常驻容量 (MiB) | 一步理想读取 (MiB) |        一步核心计算 (GFLOPs) |
+| ---------------------------- | -------------: | -----------------: | ---------------------------: |
+| MHA                          |           2048 |               2048 |                        2.147 |
+| MQA，1 KV head               |             16 |                 16 |                        2.147 |
+| SWA + GQA                    |             16 |                 16 |                        0.268 |
+| GQA，8 KV heads              |            128 |                128 |                        2.147 |
+| MLA，吸收投影                |             36 |                 36 |                        9.127 |
+| DSA + MLA                    |         40.125 |              6.375 |                        1.107 |
+| Linear Attention（无归一化） |              8 |          8，另写 8 | $4Hd_kd_v/10^9\approx 0.008$ |
+| DeltaNet                     |              8 |          8，另写 8 | $6Hd_kd_v/10^9\approx 0.013$ |
+| Gated DeltaNet / KDA         |              8 |          8，另写 8 | $7Hd_kd_v/10^9\approx 0.015$ |
 
-$1\ \mathrm{MiB}=2^{20}$ bytes，$1\ \mathrm{GFLOP}=10^9$ FLOPs。理想读取量按每份所需数据跨头复用、只读一次计算。一次乘加计 2 FLOPs。KDA 的近似值按逐元素衰减 1 次、预测点积 2 次、外积乘加 2 次、输出点积 2 次计，即 $7Hd_kd_v$，省略低阶项和短卷积。其余行只计打分与加权求和，DSA 加上 indexer 点积。不计 Top-K、权重读取、额外投影、片上缓存命中和并行通信。以上是**算术估算，不是端到端测速**。
+$1\ \mathrm{MiB}=2^{20}$ bytes，$1\ \mathrm{GFLOP}=10^9$ FLOPs。理想读取量按每份所需数据跨头复用、只读一次计算。一次乘加计 2 FLOPs。递推层按第 7.4 节估算，KDA 逐行衰减与 Gated DeltaNet 整体衰减的乘法次数相同。每层状态占 $4Hd_kd_v/2^{20}=8$ MiB，每步读写各一次，忽略短卷积和低阶项。其余行只计打分与加权求和，DSA 加上 indexer 点积。不计 Top-K、权重读取、额外投影、片上缓存命中和并行通信。以上是**算术估算，不是端到端测速**。
 
 几个容易误判的地方：
 
 1. **为什么 MLA 还比 MQA 多占 20 MiB？** 本例 MQA 每个 token 只存 $128+128=256$ 个元素，MLA 存 576 个。MLA 的优势是以一个共享 latent 支持各头不同的 K/V 升维矩阵。它能大幅压缩 MHA 的缓存，但未必比单个 KV head 更小。
 2. **为什么 DSA 保存得更多，却读得更少？** 主缓存为 $32768\times576\times2=36$ MiB，索引缓存另占 $32768\times132=4.125$ MiB。每步读取完整索引和 $2048/32768$ 的主缓存，合计 $4.125+2.25=6.375$ MiB。主分支计算缩小 16 倍，加入索引点积后，dense MLA 的核心计算量约为 DSA 的 $9.127/1.107\approx8.2$ 倍。
 3. **KDA 何时才更省容量？** 本例中 FP32 状态占 8 MiB，GQA 每个 token 占 $8\times256\times2=4096$ bytes，两者在 $L=2048$ 时一样大。若改和每 token 1152 bytes 的 MLA 比，则需要约 7282 tokens 才相等。这是容量交点，实际速度交点还受状态写回和 kernel 效率影响。
+
+### 9.3. 如何验证实际加速？
+
+固定 GPU、dtype、batch、并行策略和输入输出长度。先核对小规模数值结果，再分别测 prefill 的首 token 延迟 (TTFT) 和 decode 的单步延迟 (TPOT)。对 2K、8K、32K、128K 分别做 warm-up 和重复测量，用 GPU events 计时。解读结果时重点检查：
+
+- **GQA / MLA** 是否真的复用了共享 KV，是否发生了临时展开。用实际 HBM 读量和表中的理想读取比较。
+- **DSA** 将 index scoring、Top-K、稀疏主 attention 分开计时。用相同索引和 dense mask 对照结果，再看 kernel 是否实际跳过未选中的位置。
+- **DeltaNet / Gated DeltaNet / KDA** 对比 recurrent 和 chunkwise 两条路径的逐 token 输出及末状态，检查跨 chunk 和跨样本的状态边界。评估混合模型时，分开报告固定 batch 延迟与扩大 batch 后的总吞吐。
 
 ## References
 
@@ -753,6 +836,13 @@ $1\ \mathrm{MiB}=2^{20}$ bytes，$1\ \mathrm{GFLOP}=10^9$ FLOPs。理想读取�
 5. [GQA](https://arxiv.org/abs/2305.13245)，分组共享 K/V。
 6. [DeepSeek-V2](https://arxiv.org/abs/2405.04434)，第 2.1 节的 MLA 与 decoupled RoPE。实现可对照 [DeepSeek-V3 的 MLA.forward](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py)。
 7. [DeepSeek-V3.2-Exp 发布公告](https://api-docs.deepseek.com/news/news250929/) 及 [DeepSeek-V3.2](https://arxiv.org/html/2512.02556v1)，第 2 节的 indexer、训练和推理。另见 [模型配置](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json) 与 [Indexer、MLA 参考实现](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/inference/model.py)。
-8. [Kimi Linear](https://arxiv.org/html/2510.26692v1)，式 (1)、第 4 节、第 6.3 节及附录 B/C。另见 [Flash Linear Attention 的 KDA kernels](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/kda)。
-9. [FlashAttention](https://arxiv.org/abs/2205.14135)，分块 softmax、HBM 访问及反向重算。
-10. [Chunyu Xue · Post cards](https://dicardox.github.io/#post-cards)，同系列文章 *Training Techniques: ZeRO / FSDP / HSDP* 和 *Training Techniques: Mixed Precision Training*。
+8. [Transformers are RNNs](https://arxiv.org/abs/2006.16236)，Linear Attention 的特征映射、归一化与因果递推。
+9. [Linear Transformers Are Secretly Fast Weight Programmers](https://arxiv.org/abs/2102.11174)，Delta Rule 与关联记忆的更新。
+10. [Parallelizing Linear Transformers with the Delta Rule over Sequence Length](https://arxiv.org/abs/2406.06484)，DeltaNet 的分块并行算法。
+11. [Gated Delta Networks](https://arxiv.org/abs/2412.06464)，标量衰减门与 Delta Rule 的结合。
+12. [Kimi Linear](https://arxiv.org/html/2510.26692v1)，式 (1)、第 4 节、第 6.3 节及附录 B/C。另见 [Flash Linear Attention 的 KDA kernels](https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/kda)。
+13. [FlashAttention](https://arxiv.org/abs/2205.14135)，分块 softmax、HBM 访问及反向重算。
+14. [Online normalizer calculation for softmax](https://arxiv.org/abs/1805.02867)，在线更新归一化分母。
+15. [FlashAttention-2](https://arxiv.org/abs/2307.08691)，算法 1、2，分块前反向与线程块并行。
+16. [FlashAttention-3](https://arxiv.org/abs/2407.08608)，异步数据搬运与计算重叠。
+17. [Chunyu Xue · Post cards](https://dicardox.github.io/#post-cards)，同系列文章 *Training Techniques: ZeRO / FSDP / HSDP* 和 *Training Techniques: Mixed Precision Training*。
