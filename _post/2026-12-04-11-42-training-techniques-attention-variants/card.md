@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 17:28:32 +0800"
+updated: "2026-12-27 17:53:40 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -818,14 +818,6 @@ $1\ \mathrm{MiB}=2^{20}$ bytes，$1\ \mathrm{GFLOP}=10^9$ FLOPs。理想读取�
 1. **为什么 MLA 还比 MQA 多占 20 MiB？** 本例 MQA 每个 token 只存 $128+128=256$ 个元素，MLA 存 576 个。MLA 的优势是以一个共享 latent 支持各头不同的 K/V 升维矩阵。它能大幅压缩 MHA 的缓存，但未必比单个 KV head 更小。
 2. **为什么 DSA 保存得更多，却读得更少？** 主缓存为 $32768\times576\times2=36$ MiB，索引缓存另占 $32768\times132=4.125$ MiB。每步读取完整索引和 $2048/32768$ 的主缓存，合计 $4.125+2.25=6.375$ MiB。主分支计算缩小 16 倍，加入索引点积后，dense MLA 的核心计算量约为 DSA 的 $9.127/1.107\approx8.2$ 倍。
 3. **KDA 何时才更省容量？** 本例中 FP32 状态占 8 MiB，GQA 每个 token 占 $8\times256\times2=4096$ bytes，两者在 $L=2048$ 时一样大。若改和每 token 1152 bytes 的 MLA 比，则需要约 7282 tokens 才相等。这是容量交点，实际速度交点还受状态写回和 kernel 效率影响。
-
-## 9.3. 如何验证实际加速？
-
-固定 GPU、dtype、batch、并行策略和输入输出长度。先核对小规模数值结果，再分别测 prefill 的首 token 延迟 (TTFT) 和 decode 的单步延迟 (TPOT)。对 2K、8K、32K、128K 分别做 warm-up 和重复测量，用 GPU events 计时。解读结果时重点检查：
-
-- **GQA / MLA** 是否真的复用了共享 KV，是否发生了临时展开。用实际 HBM 读量和表中的理想读取比较。
-- **DSA** 将 index scoring、Top-K、稀疏主 attention 分开计时。用相同索引和 dense mask 对照结果，再看 kernel 是否实际跳过未选中的位置。
-- **DeltaNet / Gated DeltaNet / KDA** 对比 recurrent 和 chunkwise 两条路径的逐 token 输出及末状态，检查跨 chunk 和跨样本的状态边界。评估混合模型时，分开报告固定 batch 延迟与扩大 batch 后的总吞吐。
 
 # References
 
