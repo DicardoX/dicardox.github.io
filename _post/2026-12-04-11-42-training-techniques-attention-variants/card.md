@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-27 18:43:33 +0800"
+updated: "2026-12-28 11:15:39 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -540,15 +540,46 @@ def mla_absorbed(q_content, q_pos, C, pos_keys, U_key, U_value):
 
 ## 6.1. Lightning Indexer 与主 attention
 
-除主缓存外，每个位置 $s$ 保存一个 $d_I$ 维 index key $k_s^I$。indexer 有 $H_I$ 个 heads，第 $j$ 个 head 为当前 token 生成一个 $d_I$ 维 query $q_{t,j}^I$ 和一个标量权重 $w_{t,j}$。把缩放并入权重，位置 $s$ 的总分 $I_{t,s}$ 和选中集合 $\mathcal S_t$ 为
+**第一步，生成 index key、index query 和标量权重。** 以 [DeepSeek-V3.2 的实现](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/inference/model.py#L401) 为例，indexer 有 $H_I=64$ 个 heads，每头维度 $d_I=128$。每来一个 token，indexer 只需缓存 **1 个共享 key**，当步使用的 **64 个 query 和 64 个标量权重** 用完即可丢弃。
+
+沿用行向量记法。$x_t$ 是当前层 attention 的输入，$c_t^Q=\operatorname{RMSNorm}(x_tW^{DQ})$ 是 MLA 已经算好的 Q latent。记 $R_t^I$ 为 indexer 的部分 RoPE，它只旋转向量的前 64 维，后 64 维保持不变。
+
+$$
+\begin{aligned}
+k_s^I &= R_s^I\!\left(\operatorname{LayerNorm}(x_s W_K^I)\right),\\
+q_{t,j}^I &= R_t^I\!\left(c_t^Q W_{Q,j}^I\right),\\
+w_{t,j} &= \frac{(x_t W_w^I)_j}{\sqrt{H_I d_I}}.
+\end{aligned}
+$$
+
+- **Index key**　位置 $s$ 到达时，$W_K^I$ 将 7168 维的 $x_s$ 直接投影到 128 维，经 LayerNorm 和部分 RoPE 后写入索引缓存。所有 index heads 共享这一行，后续 query 可以反复读取它。它与 MLA 缓存的 $c_s$、$k_s^R$ 分开存储。
+- **Index query**　indexer 与 MLA 共享 1536 维的 $c_t^Q$，再用自己的升维矩阵一次投影出 $64\times128$ 个元素。$W_{Q,j}^I$ 是其中第 $j$ 个 head 的权重块，每头单独做部分 RoPE。
+- **标量权重**　$W_w^I$ 将 $x_t$ 直接投影成 64 个数，每头一个。上式把跨头求和的缩放 $1/\sqrt{H_I}$ 和点积的缩放 $1/\sqrt{d_I}$ 都并入了 $w_{t,j}$。标量权重随当前 token 和 head 变化，对所有候选位置 $s$ 共用，不做 softmax，可以为负。
+
+下面用 `index_k`、`index_q` 和 `weights_proj` 表示这三个线性层。`q_latent` 直接复用 MLA 的中间结果，`rope` 只旋转传入的切片。
+
+```python
+def index_project(x_t, q_latent, t, key_cache, index_q, index_k,
+                  k_norm, weights_proj, rope):
+    k = k_norm(index_k(x_t))                  # [128]，LayerNorm
+    k[:64] = rope(k[:64], t)
+    key_cache[t] = k                         # 每步只追加一个共享 key
+
+    q = index_q(q_latent).reshape(64, 128)    # [64, 128]
+    q[:, :64] = rope(q[:, :64], t)
+    w = weights_proj(x_t) / np.sqrt(64 * 128) # [64]
+    return q, key_cache[:t + 1], w
+```
+
+为突出投影过程，这里省略了 Hadamard 变换和 FP8 量化。参考实现先对 Q、K 做相同的归一化 Hadamard 变换，量化前点积保持不变。量化后，代码将 `q_scale` 乘入权重，`k_scale` 随 key 一起缓存。
+
+**第二步，选位置。** 对每个可见位置 $s$，各头先计算点积并做 ReLU，再乘以各自的标量权重。将各头的贡献相加得到总分 $I_{t,s}$，取分数最高的至多 $K$ 个位置组成 $\mathcal S_t$。
 
 $$
 I_{t,s}=\sum_{j=1}^{H_I} w_{t,j}
 \operatorname{ReLU}\left(q_{t,j}^I\cdot k_s^I\right),\qquad
 \mathcal S_t=\operatorname{TopKIndices}_{s\le t}(I_{t,s},\min(K,t+1)).
 $$
-
-**第一步，选位置。** 所有 index heads 读同一张 `index_keys`。每头先对自己的点积做 ReLU，再乘该头的权重，最后把各头结果加起来。
 
 ```python
 def select_positions(index_queries, index_keys, head_weights, top_k):
@@ -567,7 +598,7 @@ def select_positions(index_queries, index_keys, head_weights, top_k):
     return ranked[:top_k]                  # 只返回位置编号
 ```
 
-**第二步，取出对应的缓存，再算主 attention。** 令 `C` 的每行是一个 $r$ 维 MLA latent，`pos_keys` 的每行是一个 $d_p$ 维位置 key。`ids` 是上一步得到的位置编号。第 5 节的 `mla_absorbed` 只需换掉这两份输入。
+**第三步，取出对应的缓存，再算主 attention。** 令 `C` 的每行是一个 $r$ 维 MLA latent，`pos_keys` 的每行是一个 $d_p$ 维位置 key。`ids` 是上一步得到的位置编号。第 5 节的 `mla_absorbed` 只需换掉这两份输入。
 
 ```python
 def dsa_step(ids, q_content, q_pos, C, pos_keys, U_key, U_value):
@@ -582,7 +613,7 @@ def dsa_step(ids, q_content, q_pos, C, pos_keys, U_key, U_value):
     return np.stack(outputs)
 ```
 
-调用时，先执行 `ids = select_positions(index_queries, index_keys, head_weights, top_k)`，再把 `ids` 传给 `dsa_step`。图 6 中 `ranked[:3]` 返回 `[4, 1, 7]`，图中按原位置显示为 `[1, 4, 7]`。只要两份缓存使用相同的排列，最终加权和就相同。实际 kernel 可直接做 Top-K，省去示例中的全排序。
+将 `index_project` 返回的三个量依次传给 `select_positions`，再把选出的 `ids` 传给 `dsa_step`。图 6 中 `ranked[:3]` 返回 `[4, 1, 7]`，图中按原位置显示为 `[1, 4, 7]`。只要两份缓存使用相同的排列，最终加权和就相同。实际 kernel 可直接做 Top-K，省去示例中的全排序。
 
 整段 prefill 时，每行 query 的可见前缀都不同，必须先排除未来位置，再做 Top-$K$。只在最后给主 attention 加 causal mask 可能让未来 token 抢走本该留给历史 token 的名额。
 
