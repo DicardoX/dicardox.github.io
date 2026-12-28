@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 14:55:24 +0800"
+updated: "2026-12-28 23:40:48 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -688,72 +688,156 @@ $$
 
 # 7. Linear Attention / DeltaNet / Gated DeltaNet
 
-**核心思路**　把历史 K/V 压缩到一张固定大小的状态矩阵里。三种方法的区别在于如何处理新信息。Linear Attention 直接累加，DeltaNet 先读出已有的预测，只写入差额，Gated DeltaNet 还会在读写前衰减历史。
+**核心思路**　MHA 按位置保存每个 token 的 K/V。每生成一个 token，当前 query 都要读取整个可见前缀。Linear Attention 将历史 K/V 的信息累积到一张固定大小的状态矩阵中。每一步只需更新这张矩阵，再从中读取输出，单步计算量和缓存容量都与历史长度无关。
 
-以下只看一个 head。位置 $t$ 的输入经投影得到 $d_k$ 维的 query $q_t$、key $k_t$ 和 $d_v$ 维的 value $v_t$，均用列向量表示。状态 $S_t\in\mathbb R^{d_k\times d_v}$ 从全零矩阵开始更新，$o_t$ 是当前输出。
+三种方法的区别在于 **同一个 key 再次出现时，如何处理它对应的新 value**。
 
-## 7.1. Linear Attention · 2020.06
+| 方法             | 状态更新策略                                      |
+| ---------------- | ------------------------------------------------- |
+| Linear Attention | 将新 value 直接累加到状态中                       |
+| DeltaNet         | 用 key 读出已有预测，只写入预测误差的一部分或全部 |
+| Gated DeltaNet   | 先衰减整张历史状态，再用 Delta Rule 修正预测      |
 
-先看不带 softmax 和归一化的点积 attention。用 $s$ 遍历所有可见位置，借助矩阵乘法的结合律，可以把与当前 query 无关的部分提前算好。
+以下只看一个 head。位置 $t$ 的 query $q_t$ 和 key $k_t$ 都是 $d_k$ 维列向量，value $v_t$ 和输出 $o_t$ 都是 $d_v$ 维列向量。状态矩阵 $S_t\in\mathbb R^{d_k\times d_v}$ 表示处理完位置 $t$ 后的状态，初始状态 $S_{-1}$ 为全零矩阵。
 
-$$
-o_t=\sum_{s\le t}v_s(k_s^\top q_t)
-=\underbrace{\left(\sum_{s\le t}k_s v_s^\top\right)^\top}_{S_t^\top}q_t,
-\qquad S_t=S_{t-1}+k_t v_t^\top.
-$$
+### 7.1. Linear Attention · 2020.06
 
-每步只需把当前 key 和 value 的外积加到 $S$，再用 query 读一次 $S$。例如 $k_t=(1,0)^\top$ 时，外积只把 $v_t^\top$ 加到第一行。若同一个 key 先后写入两个 value，再用它查询，得到的是两者之和。
-
-原论文用非负特征映射 $\phi$ 变换 Q/K，并用权重之和归一化。此时还要维护一个累加向量 $z_t$，初值为零。
+**从 Attention 到 RNN。** 在因果 Softmax Attention 中，当前位置 $t$ 的输出是所有可见位置的 value 的加权和。
 
 $$
-S_t=S_{t-1}+\phi(k_t)v_t^\top,\qquad
-z_t=z_{t-1}+\phi(k_t),\qquad
-o_t=\frac{S_t^\top\phi(q_t)}{z_t^\top\phi(q_t)}.
+o_t=
+\frac{\sum_{s\le t}\exp(k_s^\top q_t/\sqrt{d_k})v_s}
+{\sum_{s\le t}\exp(k_s^\top q_t/\sqrt{d_k})}.
 $$
 
-如果只写入同一个 key 两次，归一化后读出的是两个 value 的平均值。为了单独比较写入规则，下文的 Linear Attention 统一采用第一种无归一化形式。
-
-## 7.2. DeltaNet · 2021.02
-
-如果新 value 是对旧值的修正，直接累加就会保留过多旧信息。DeltaNet 先用 **key** 读出更新前的预测 $\hat v_t$，再按写入门 $\beta_t$ 修正预测误差，最后用 **query** 读取更新后的状态。
+指数运算把当前 query 和每个历史 key 耦合在一起。为了看清哪些计算可以提前完成，先去掉 softmax 和缩放因子，直接用点积作为权重。利用矩阵乘法的结合律，可以改变计算顺序。
 
 $$
-\hat v_t=S_{t-1}^\top k_t,\qquad
-S_t=S_{t-1}+\beta_t k_t(v_t-\hat v_t)^\top,\qquad
-o_t=S_t^\top q_t.
+\begin{aligned}
+o_t
+&=\sum_{s\le t}v_s(k_s^\top q_t)\\
+&=\sum_{s\le t}(v_s k_s^\top)q_t\\
+&=\left(\sum_{s\le t}k_s v_s^\top\right)^\top q_t.
+\end{aligned}
 $$
 
-$\beta_t\in[0,1]$ 是由当前输入生成的标量。若 $\|k_t\|_2=1$，更新后用同一个 key 查询，得到
+第一行先算 $q_t$ 与每个 $k_s$ 的点积，再对 $v_s$ 加权求和。最后一行先把每对 K/V 的外积加起来，再乘 $q_t$。括号中的和与当前 query 无关，可以直接复用上一步的结果。将这个和记为 $S_t$，就得到类似 RNN 的递推形式。
 
 $$
-S_t^\top k_t=(1-\beta_t)\hat v_t+\beta_t v_t.
+S_t=S_{t-1}+k_t v_t^\top,\qquad o_t=S_t^\top q_t.
 $$
 
-因此 $\beta_t=0.5$ 时只修正一半误差，$\beta_t=1$ 时旧预测被完整替换。与 $k_t$ 正交的 key 读数不变，其他 key 的读数可能受到影响。
+**状态矩阵的写入与读取。** 把 $S_t$ 看作 $d_k$ 行向量，每行有 $d_v$ 个元素。
 
-这条更新规则也称为 **Delta Rule**。它等价于对重构误差 $\tfrac12\|S^\top k_t-v_t\|_2^2$ 做一步学习率为 $\beta_t$ 的梯度下降。这里更新的是前向过程中的序列状态 $S$，模型参数保持不变。
+- **写入**时，外积 $k_t v_t^\top$ 的第 $i$ 行为 $k_t[i]v_t^\top$。key 的每个分量决定向对应行写入多少信息。
+- **读取**时，$S_t^\top q_t$ 用 $q_t[i]$ 对第 $i$ 行加权，再将所有行相加，得到一个 $d_v$ 维向量。
 
-## 7.3. Gated DeltaNet · 2024.12
+例如，$k_t=(1,0)^\top$ 时，只有第一行加上 $v_t^\top$。若 $q_t=(1,0)^\top$，就读出更新后的第一行。若 $q_t=(0.5,0.5)^\top$，则读出两行的平均值。
 
-当话题切换时，旧信息可能分布在许多 key 上。Gated DeltaNet 为每个 token 的每个 head 再生成一个标量 $\alpha_t\in[0,1]$，先让整张状态保留原来的 $\alpha_t$ 倍，再执行 Delta Rule。
+**特征映射与归一化。** 原论文用非负特征映射 $\phi$ 变换 Q/K，例如 $\phi(x)=\operatorname{ELU}(x)+1$，再用内积 $\phi(k_s)^\top\phi(q_t)$ 衡量相似度。为了让各位置的权重之和为 1，需要将加权和除以所有相似度之和。分母也可以递推计算，只需额外维护一个初值为零的向量 $z_t$。
+$$
+\begin{aligned}
+S_t &= S_{t-1}+\phi(k_t)v_t^\top,\\
+z_t &= z_{t-1}+\phi(k_t),\\
+o_t &= \frac{S_t^\top\phi(q_t)}{z_t^\top\phi(q_t)}.
+\end{aligned}
+$$
+
+上述特征映射改变了相似度函数，结果通常与 Softmax Attention 不同。为单独比较写入规则，下文的 Linear Attention 采用无归一化形式。
+
+**直接累加的局限性。** 假设从空状态开始，同一个单位长度的 key 先后写入 $v_1$ 和 $v_2$。再用这个 key 查询，无归一化版本得到 $v_1+v_2$，归一化版本得到两者的平均值。**如果 $v_2$ 是对 $v_1$ 的更正，两种结果都会保留旧值的影响**。
+
+### 7.2. DeltaNet · 2021.02
+
+**基于预测误差的状态更新。** DeltaNet 先用当前 key 读取历史状态，得到已有预测 $\hat v_t$，再计算它与目标 $v_t$ 的差额。若预测已经准确，本次就无需重复写入。这个更新规则称为 **Delta Rule**。
+$$
+\begin{aligned}
+\hat v_t &= S_{t-1}^\top k_t,\\
+S_t &= S_{t-1}+\beta_t k_t(v_t-\hat v_t)^\top,\\
+o_t &= S_t^\top q_t.
+\end{aligned}
+$$
+
+这里有两次读取。写入前用 **key** 查询旧状态，确定需要修正多少。写入后用 **query** 查询新状态，得到当前 token 的输出。$k_t$ 和 $q_t$ 可以不同。写入门 $\beta_t\in[0,1]$ 是每个 head 根据当前输入生成的标量，控制本次修正的幅度。
+
+**Delta Rule 的覆盖机制与信息干扰。** 若 key 经过 L2 归一化，满足 $\|k_t\|_2=1$，更新后用同一个 key 再读一次，就能直接看出 $\beta_t$ 的作用。
 
 $$
-\bar S_t=\alpha_t S_{t-1},\qquad
-\hat v_t=\bar S_t^\top k_t,\qquad
-S_t=\bar S_t+\beta_t k_t(v_t-\hat v_t)^\top,\qquad
-o_t=S_t^\top q_t.
+\begin{aligned}
+S_t^\top k_t
+&=\hat v_t+\beta_t(v_t-\hat v_t)k_t^\top k_t\\
+&=(1-\beta_t)\hat v_t+\beta_t v_t.
+\end{aligned}
 $$
 
-**$\alpha_t$ 控制保留多少历史，$\beta_t$ 控制修正多少误差。** 当 $\alpha_t=1$ 时，更新退化为 DeltaNet。当 $\beta_t=0$ 时，只执行衰减。
+当 $\beta_t=0$ 时，旧预测保持不变。$\beta_t=0.5$ 时，预测向目标值靠近一半。$\beta_t=1$ 时，原来的预测被 $v_t$ 完整替换。
 
-![图 7. 对同一个 key，分别累加 value、修正误差、先衰减再修正](figures/171957-linear-delta.png#0.5)
+同一张矩阵还保存着其他 key 的信息。对于另一个 key $k_s$，本次更新带来的读数变化为
 
-图 7 中，$q_t=k_t=(1,0)^\top$，目标 $v_t=(8,3)^\top$。DeltaNet 从第一行读出 $(4,2)$，修正一半误差后得到 $(6,2.5)$。Gated DeltaNet 先把两行都减半，再从第一行读出 $(2,1)$，修正后得到 $(5,2)$。**第二行没有参与写入，却也从 $(2,4)$ 变成了 $(1,2)$**，第 8 节的 KDA 可以单独保留这一行。
+$$
+S_t^\top k_s-S_{t-1}^\top k_s
+=\beta_t(v_t-\hat v_t)(k_t^\top k_s).
+$$
 
-## 7.4. 伪代码与性能分析
+当 $k_s$ 与 $k_t$ 正交时，点积为零，更新不会影响 $k_s$ 的读数。其他条件相同时，点积的绝对值越大，读数变化越大。这解释了不同 key 的信息为何可能相互干扰。
 
-以下函数每次处理一个 token。`state` 的形状为 `[dk, dv]`，其余向量均为一维数组。`np.outer(key, value)` 的第 `i` 行等于 `key[i] * value`。
+**梯度下降视角下的 Delta Rule。** 将 $S^\top$ 看作从 key 到 value 的线性映射。给定当前的 $k_t,v_t$，定义重构损失 $\mathcal L(S)=\tfrac12\|S^\top k_t-v_t\|_2^2$。对 $S$ 求梯度，再以 $\beta_t$ 为步长做一次梯度下降。
+
+$$
+\begin{aligned}
+\nabla_S\mathcal L(S)&=k_t(S^\top k_t-v_t)^\top,\\
+S_t&=S_{t-1}-\beta_t\nabla_S\mathcal L(S_{t-1})\\
+&=S_{t-1}+\beta_t k_t(v_t-\hat v_t)^\top.
+\end{aligned}
+$$
+
+这恰好是 Delta Rule。这里的梯度下降用于解释前向过程中序列状态 $S$ 的更新。模型参数仍由训练时的反向传播和 optimizer 更新。
+
+### 7.3. Gated DeltaNet · 2024.12
+
+**历史状态的衰减机制。** Delta Rule 沿当前 key 的方向修正预测，与它正交的方向保持不变。当话题切换时，过时信息可能分散在许多方向上。Gated DeltaNet 为每个 token 的每个 head 再生成一个标量 $\alpha_t\in[0,1]$，先衰减整张状态矩阵，再执行 Delta Rule。
+
+$$
+\begin{aligned}
+\bar S_t &= \alpha_t S_{t-1},\\
+\hat v_t &= \bar S_t^\top k_t,\\
+S_t &= \bar S_t+\beta_t k_t(v_t-\hat v_t)^\top,\\
+o_t &= S_t^\top q_t.
+\end{aligned}
+$$
+
+**$\alpha_t$ 控制保留多少历史，$\beta_t$ 控制修正多少误差。** 计算误差时使用的是衰减后的预测 $\hat v_t$。当 $\alpha_t=1$ 时，更新退化为 DeltaNet。当 $\beta_t=0$ 时，只衰减历史状态，不写入新信息。
+
+**数值示例。** 图 7 中，三种方法从相同的状态出发，接收相同的 query、key 和 value。
+
+$$
+S_{t-1}=\begin{bmatrix}4&2\\2&4\end{bmatrix},\qquad
+q_t=k_t=(1,0)^\top,\qquad v_t=(8,3)^\top,\qquad
+\alpha_t=\beta_t=0.5.
+$$
+
+![图 7. 对同一个 key，分别累加 value、修正误差、先衰减再修正](figures/234034-linear-delta.png)
+
+**状态矩阵的行与列。** 每一行对应 key 的一个特征，每一列对应 value 的一个特征。以图中的 Linear Attention 为例，把 $T$ 个历史 token 的 key 和 value 分别按行堆叠，得到的 $K$ 和 $V$ 形状均为 $T\times 2$。计算 $S_{t-1}=K^\top V$ 时，沿 token 维求和，得到 $2\times 2$ 的状态矩阵。因此，第一行 $(4,2)$ 汇总了所有历史 token 在第一个 key 特征上的贡献。
+
+**写入与读取。** 当前 token 的 $k_t$ 和 $q_t$ 由不同的投影得到。为方便比较，图中让两者都取 $(1,0)^\top$。其中的 $1$ 和 $0$ 分别是第一行和第二行的权重。
+
+- **写入时**，$k_t$ 决定每一行加上多少。以 Linear Attention 为例，第一行加上 $1\times(8,3)$，第二行加上 $0\times(8,3)$。
+- **读取时**，$q_t$ 对更新后的各行加权求和。这里读出的是 $1\times(12,5)+0\times(2,4)=(12,5)$。若只把 $q_t$ 改为 $(0,1)^\top$，写入结果不变，读出的就是第二行 $(2,4)$。
+
+**三种更新规则的对比。**
+
+- **Linear Attention** 直接累加目标值，得到 $(4,2)+(8,3)=(12,5)$。
+- **DeltaNet** 从第一行读出 $(4,2)$，与目标相差 $(4,1)$。修正一半误差后得到 $(4,2)+0.5\times(4,1)=(6,2.5)$。
+- **Gated DeltaNet** 先把两行都减半，第一行变为 $(2,1)$，与目标相差 $(6,2)$。修正后得到 $(2,1)+0.5\times(6,2)=(5,2)$。
+
+对于未参与外积更新的第二行，Linear Attention 和 DeltaNet 都保留了原来的 $(2,4)$，Gated DeltaNet 却将它也衰减为 $(1,2)$。若希望第一行减半、第二行完整保留，就需要第 8 节 KDA 的逐行衰减机制。
+
+### 7.4. 伪代码与性能分析
+
+#### 7.4.1. 伪代码实现
+
+以下函数每次处理一个 token 的一个 head。`state` 的形状为 `[dk, dv]`，Q/K/V 均为一维数组。`np.outer(key, value)` 计算外积，`query @ updated` 对更新后的状态矩阵逐行加权求和。
 
 ```python
 def linear_step(query, key, value, state):
@@ -771,15 +855,102 @@ def gated_delta_step(query, key, value, alpha, beta, state):
     return delta_step(query, key, value, beta, decayed)
 ```
 
-按每个 head、每个 decode 步统计，一次乘加计 2 FLOPs。设状态元素占 $b_s$ bytes，假设 kernel 只从显存读一次旧状态、写一次新状态，忽略投影、门值生成和低阶向量运算。
+每个函数都返回当前输出和新状态。输出交给后续网络层，新状态传给同一层、同一 head 的下一个 token。
 
-| 方法             | 核心计算           | 近似 FLOPs | 状态读写合计 (bytes) |
-| ---------------- | ------------------ | ---------: | -------------------: |
-| Linear Attention | 外积累加、输出     |  $4d_kd_v$ |        $2b_s d_kd_v$ |
-| DeltaNet         | 多一次 key 预测    |  $6d_kd_v$ |        $2b_s d_kd_v$ |
-| Gated DeltaNet   | 再多一次整矩阵衰减 |  $7d_kd_v$ |        $2b_s d_kd_v$ |
+#### 7.4.2. FLOPs
 
-处理长度为 $T$ 的序列，每头前向计算量为 $\Theta(Td_kd_v)$。Decode 时每头只保留 $d_kd_v$ 个状态元素，单步开销与历史长度无关。训练时可在块内并行计算、块间传递状态，仍需保存或重算中间激活。
+按单个 head、单步 decode 统计，一次乘加计 2 FLOPs。一次矩阵与向量相乘需要约 $2d_kd_v$ FLOPs。外积累加对每个状态元素做一次乘加，开销相同。整张矩阵的衰减则只需对每个元素做一次乘法。
+
+| 核心操作            | Linear Attention |  DeltaNet | Gated DeltaNet |
+| ------------------- | ---------------: | --------: | -------------: |
+| 历史状态衰减        |                — |         — |       $d_kd_v$ |
+| 使用 key 预测 value |                — | $2d_kd_v$ |      $2d_kd_v$ |
+| 外积累加            |        $2d_kd_v$ | $2d_kd_v$ |      $2d_kd_v$ |
+| 使用 query 读取输出 |        $2d_kd_v$ | $2d_kd_v$ |      $2d_kd_v$ |
+| **合计**            |        $4d_kd_v$ | $6d_kd_v$ |      $7d_kd_v$ |
+
+以上只计递推核心，忽略投影、门值生成、短卷积和低阶向量运算。
+
+- **Decode**　可见长度为 $L$ 时，MHA 每头需要约 $2L(d_k+d_v)$ FLOPs。递推方法每步都处理同样大小的矩阵，开销与 $L$ 无关。
+- **训练 / prefill**　处理长度为 $T$ 的序列，MHA 每头的前向计算量为 $\Theta(T^2(d_k+d_v))$。按上述递推公式，三种方法均为 $\Theta(Td_kd_v)$。固定 head 维度时，计算量随序列长度线性增长。
+
+#### 7.4.3. 显存
+
+**KV Cache 与递推状态的存储方式。** 设 batch size 为 $B$，每层有 $H$ 个 heads。下表给出单层缓存的逻辑形状，省略具体 kernel 的物理布局。
+
+| 方法                                         | 缓存内容               | Tensor Shape     |
+| -------------------------------------------- | ---------------------- | ---------------- |
+| MHA                                          | Key Cache              | `[B, H, L, dk]`  |
+| MHA                                          | Value Cache            | `[B, H, L, dv]`  |
+| Linear Attention / DeltaNet / Gated DeltaNet | 每个 head 一张状态矩阵 | `[B, H, dk, dv]` |
+
+以无归一化的 Linear Attention 为例。将前 $L=t+1$ 个位置的 key 和 value 分别按行堆叠成 $K\in\mathbb R^{L\times d_k}$ 和 $V\in\mathbb R^{L\times d_v}$，则
+
+$$
+S_t=K^\top V=\sum_{s=0}^{t}k_s v_s^\top,\qquad
+S_t[i,j]=\sum_{s=0}^{t}k_s[i]v_s[j].
+$$
+
+矩阵乘法沿序列维求和，原来的 $L$ 行 K/V 被汇总为一张 $d_k\times d_v$ 的矩阵。**MHA 可以按位置取出某个历史 token 的 K/V，递推状态通常无法单独恢复它们。** DeltaNet 和 Gated DeltaNet 采用相同的状态形状，但由于写入规则不同，状态一般不等于 $K^\top V$。
+
+下面对比同一个 head 在 decode 时的缓存操作。MHA 每步追加一行 K/V，再读取整个可见前缀。Linear Attention 每步覆盖同一张状态矩阵。
+
+```python
+# MHA：按位置追加 K/V
+K_cache = np.zeros((max_seq_len, dk))
+V_cache = np.zeros((max_seq_len, dv))
+for t, x_t in enumerate(inputs):
+    q, k, v = project(x_t)
+    K_cache[t] = k
+    V_cache[t] = v
+    scores = K_cache[:t + 1] @ q / np.sqrt(dk)
+    output = softmax(scores) @ V_cache[:t + 1]
+
+# Linear Attention：原地更新固定大小的状态
+state = np.zeros((dk, dv))
+for x_t in inputs:
+    q, k, v = project(x_t)
+    state += np.outer(k, v)
+    output = q @ state
+```
+
+Prefill 结束后，每层的每个 head 保留最后一个位置的状态，作为 decode 的初始状态。此后每步都可以用新状态覆盖旧状态。带归一化的 Linear Attention 还需缓存向量 $z_t$，形状为 `[B, H, d_phi]`，其中 $d_\phi$ 是特征映射的输出维度。采用短因果卷积的实现还需保留最近若干个 token 的卷积输入。
+
+**缓存容量。** 设 KV 元素占 $b$ bytes，状态元素占 $b_s$ bytes。只计已使用的 K/V 和主要递推状态，不计预分配的空闲空间、归一化向量和卷积缓存。
+
+$$
+\begin{aligned}
+\mathrm{Cache}_{\mathrm{MHA}} &= bBHL(d_k+d_v),\\
+\mathrm{Cache}_{\mathrm{Recurrent}} &= b_sBHd_kd_v.
+\end{aligned}
+$$
+
+以 $B=1$、$H=128$、$d_k=d_v=128$ 为例，MHA 使用 BF16 K/V，三种递推方法使用 FP32 状态矩阵。
+
+| 可见长度 | MHA 单层 KV cache | 单层递推状态 |
+| -------: | ----------------: | -----------: |
+|      128 |             8 MiB |        8 MiB |
+|       1K |            64 MiB |        8 MiB |
+|       8K |           512 MiB |        8 MiB |
+|      32K |             2 GiB |        8 MiB |
+
+本例中，序列短于 128 个 token 时，MHA 的有效缓存反而更小。GQA 让多个 heads 共享 K/V，MLA 压缩了每个位置的缓存，因此与这两种方法相比，递推状态要在更长的上下文中才体现出容量优势。
+
+**显存读写。** MHA 每步需要读取可见前缀的 K/V，并写入当前 token 的 K/V。递推方法需要读取旧状态、写回新状态。若通过算子融合使每个状态元素只从显存读取一次、写回一次，则每步的状态读写总量为
+
+$$
+\mathrm{IO}_{\mathrm{Recurrent}}=2b_sBHd_kd_v.
+$$
+
+沿用上述配置，每层每步读 8 MiB、写 8 MiB，合计 16 MiB。如果将衰减、预测、更新和输出拆成多个 kernel，中间矩阵可能反复读写显存，实际流量会更高。
+
+#### 7.4.4. 训练并行化（Chunkwise Parallelism）
+
+递推公式中的 $S_t$ 依赖 $S_{t-1}$。若训练时逐个 token 串行执行，大量小矩阵运算很难充分利用 GPU。Linear Attention 的外积 $k_t v_t^\top$ 可以独立计算，再通过并行前缀和得到各位置的状态。DeltaNet 的写入量还依赖旧状态给出的预测，无法直接对原始 K/V 的外积做前缀和。
+
+分块并行将长序列切成多个 chunk。**块内**通过矩阵运算批量计算 token 之间的依赖和各位置的输出。**块间**只传递块末的状态矩阵，作为下一块的初始状态。这样可以减少沿序列逐步执行的次数，也无需为每个 token 都向显存写回一张完整的状态矩阵。
+
+固定大小的状态描述的是推理时需要跨步保留的信息。训练时，反向传播仍需保存或重算中间激活，实际显存开销会随序列长度增长。
 
 # 8. KDA (Kimi Delta Attention) · 2025.10
 
