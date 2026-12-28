@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 23:46:34 +0800"
+updated: "2026-12-29 00:11:20 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -750,7 +750,6 @@ $$
 ## 7.2. DeltaNet · 2021.02
 
 **基于预测误差的状态更新。** DeltaNet 先用当前 key 读取历史状态，得到已有预测 $\hat v_t$，再计算它与目标 $v_t$ 的差额。若预测已经准确，本次就无需重复写入。这个更新规则称为 **Delta Rule**。
-
 $$
 \begin{aligned}
 \hat v_t &= S_{t-1}^\top k_t,\\
@@ -759,7 +758,17 @@ o_t &= S_t^\top q_t.
 \end{aligned}
 $$
 
-这里有两次读取。写入前用 **key** 查询旧状态，确定需要修正多少。写入后用 **query** 查询新状态，得到当前 token 的输出。$k_t$ 和 $q_t$ 可以不同。写入门 $\beta_t\in[0,1]$ 是每个 head 根据当前输入生成的标量，控制本次修正的幅度。
+这里有两次读取。写入前用 **key** 查询旧状态，确定需要修正多少。写入后用 **query** 查询新状态，得到当前 token 的输出。$k_t$ 和 $q_t$ 可以不同。
+
+**写入门的计算。** 按照[原论文式 (21)](https://arxiv.org/pdf/2102.11174#page=4)，DeltaNet 将当前 token 在这一层的输入向量 $x_t\in\mathbb R^D$ 通过一个独立的线性层投影为 $H$ 个数，再逐个应用 sigmoid，为每个 head 生成一个介于 $0$ 和 $1$ 之间的标量。
+
+$$
+\boldsymbol{\beta}_t=\operatorname{sigmoid}(W_\beta x_t),\qquad
+W_\beta\in\mathbb R^{H\times D},\qquad
+\beta_{t,h}=\frac{1}{1+\exp(-w_{\beta,h}^\top x_t)}.
+$$
+
+$H$ 是 head 数，$w_{\beta,h}^\top$ 是可学习矩阵 $W_\beta$ 的第 $h$ 行。上面的单头公式将 $\beta_{t,h}$ 简写为 $\beta_t$。同一层的所有 token 共享 $W_\beta$，但输入不同，门值也可以不同。$\beta_t$ 控制写入比例，整个误差向量 $v_t-\hat v_t$ 共用这一个系数。例如，某个 head 的投影结果为 $0$ 时，$\beta_t=\operatorname{sigmoid}(0)=0.5$，只写入一半误差。
 
 **Delta Rule 的覆盖机制与信息干扰。** 若 key 经过 L2 归一化，满足 $\|k_t\|_2=1$，更新后用同一个 key 再读一次，就能直接看出 $\beta_t$ 的作用。
 
@@ -771,7 +780,7 @@ S_t^\top k_t
 \end{aligned}
 $$
 
-当 $\beta_t=0$ 时，旧预测保持不变。$\beta_t=0.5$ 时，预测向目标值靠近一半。$\beta_t=1$ 时，原来的预测被 $v_t$ 完整替换。
+因此，$\beta_t$ 越接近 $0$，保留的旧预测越多。$\beta_t$ 越接近 $1$，更新后的预测就越接近目标 $v_t$。
 
 同一张矩阵还保存着其他 key 的信息。对于另一个 key $k_s$，本次更新带来的读数变化为
 
