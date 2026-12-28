@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 14:22:02 +0800"
+updated: "2026-12-28 14:29:19 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -622,7 +622,7 @@ def dsa_step(ids, q_content, q_pos, C, pos_keys, U_key, U_value):
 DeepSeek-V3.2 技术报告采用两阶段训练：
 
 1. **Dense warm-up**。冻结主模型，保留 dense attention。将主 attention 各头的 softmax 概率相加，再在 token 维归一化得到目标分布 $p$，用 $D_{\mathrm{KL}}(p\parallel\operatorname{softmax}(I))$ 训练 indexer。
-2. **Sparse training**。启用 Top-$K$，主模型根据语言建模 loss 更新。仅在选中的集合上对齐两种分布。indexer 的输入做 `detach`，目标分布也停止梯度，indexer 只接收对齐 loss 的梯度。
+2. **Sparse training**。对每个 query，indexer 先选出得分最高的 $K$ 个位置，主 attention 只在这些位置上计算注意力。将各头的注意力概率取平均，得到目标分布 $p$，再对同一批位置的 indexer 分数做 softmax，得到预测分布 $q$。训练时，Top-$K$ 选出的索引视为常量，语言建模 loss 的梯度无法通过索引传给 indexer，因此只更新主模型。indexer 则通过最小化 $D_{\mathrm{KL}}(p\parallel q)$ 学习给主 attention 更关注的位置打更高的分。对 indexer 的输入和目标分布 $p$ 做 `detach`，可阻止该损失的梯度回传到主模型。
 
 ## 6.3. 性能分析
 
