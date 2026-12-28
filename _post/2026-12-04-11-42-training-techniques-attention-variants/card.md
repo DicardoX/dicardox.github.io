@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 14:29:19 +0800"
+updated: "2026-12-28 14:55:24 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -626,16 +626,65 @@ DeepSeek-V3.2 技术报告采用两阶段训练：
 
 ## 6.3. 性能分析
 
-令 $K'=\min(K,L)$。对吸收后的 MLA，decode 一步的主要点积和聚合开销为
+以采用 Weight Absorption 的 MLA 为基准，比较开启 DSA 前后的计算量和显存开销。设可见序列长度为 $L$，主 attention 有 $H$ 个 heads，KV latent 维度为 $r$，RoPE 维度为 $d_p$。Lightning Indexer 有 $H_I$ 个 heads，每头维度为 $d_I$，最多选取 $K$ 个位置。以下假设 $L>K$。
+
+### 6.3.1. FLOPs
+
+单步 decode 时，MLA 的每个 head 都需要与全部 $L$ 个位置计算注意力。其中，计算 attention scores 需要 $2L(r+d_p)$ FLOPs，对 KV latent 加权求和需要 $2Lr$ FLOPs。开启 DSA 后，主 attention 只需处理选中的 $K$ 个位置，但 indexer 仍需扫描全部 $L$ 个位置。
 
 $$
-\underbrace{2LH_Id_I}_{\text{indexer}}+
-\underbrace{2HK'(2r+d_p)}_{\text{sparse MLA}}.
+\begin{aligned}
+\mathrm{FLOPs}_{\mathrm{MLA}}
+&= 2HL(2r+d_p),\\
+\mathrm{FLOPs}_{\mathrm{DSA}}
+&= \underbrace{2H_ILd_I}_{\text{Indexer}}
++ \underbrace{2HK(2r+d_p)}_{\text{Sparse MLA}}.
+\end{aligned}
 $$
 
-- **训练 / prefill** 设整段序列长为 $T$，主分支处理 $\sum_{i=1}^{T}\min(i,K)$ 个位置对，$T\ge K$ 时为 $TK-K(K-1)/2$。indexer 仍检查 $T(T+1)/2$ 对。因此主分支可近似按 $TK$ 增长，端到端仍有二次项。
-- **缓存容量**包含完整的 MLA cache 和所有 index keys。设主缓存每个元素占 $b$ bytes，每步理想读取量为 $Lb_I+K'b(r+d_p)$ bytes，其中 $b_I$ 是每个位置的 index key 连同量化 scale 的字节数。Top-K、非连续读取和负载不均也需要时间。
-- **实现差异**可以直接对照 DeepSeek-V3.2 的 `Indexer.forward` 和 `MLA.forward`。公开参考版先计算全量 `scores`，再通过 `scatter_` 构造 `index_mask`。它方便验证结果，但已经执行的全量矩阵乘不会被 mask 消除。要省掉这部分工作，需要在主分支计算前拿到索引，再按索引加载并计算。短序列时，连续的 dense kernel 反而可能更快。
+因此，开启 DSA 后的计算量占原来的比例为
+
+$$
+\frac{\mathrm{FLOPs}_{\mathrm{DSA}}}{\mathrm{FLOPs}_{\mathrm{MLA}}}
+=\frac{H_Id_I}{H(2r+d_p)}+\frac{K}{L}.
+$$
+
+以 DeepSeek-V3.2 的配置为例，$H=128$，$r=512$，$d_p=64$，$H_I=64$，$d_I=128$，$K=2048$。当 $L=32768$ 时，indexer 的计算量约为原 MLA 的 5.9%，稀疏主 attention 的计算量为原来的 6.25%，合计约为 **12.1%（计算量降低至约 1/8.2）**。
+
+对于训练和 prefill，设整段序列长度为 $T$。主 attention 的计算复杂度从 $O(T^2)$ 降至 $O(TK)$，但 indexer 仍需为每个 query 扫描全部可见位置，保留了 $O(T^2)$ 的计算复杂度。由于 indexer 的 head 数量更少、维度更小，且无需对 value 加权求和，其计算开销远低于原来的 dense MLA。
+
+### 6.3.2. 显存
+
+**显存容量（KV Cache）。** DSA 仍需保留全部历史位置的 MLA cache，因为当前未被选中的 token 可能被后续 query 选中。此外，每个位置还需要额外缓存一个所有 index heads 共享的 index key。设 MLA cache 每个元素占 $b$ bytes，每个位置的 index key 连同量化 scale 占 $b_I$ bytes，则
+
+$$
+\begin{aligned}
+\mathrm{Cache}_{\mathrm{MLA}} &= Lb(r+d_p),\\
+\mathrm{Cache}_{\mathrm{DSA}} &= Lb(r+d_p)+Lb_I.
+\end{aligned}
+$$
+
+沿用上述配置，MLA cache 使用 BF16（$b=2$），index key 使用 FP8，每个位置存储 128 个 FP8 元素和 1 个 FP32 scale（$b_I=132$）。当 $L=32768$ 时，单层缓存从 36 MiB 增加至 40.125 MiB，**显存容量开销增加约 11.5%**。
+
+**显存读写（Memory Access）。** 单步 decode 时，MLA 需要读取全部历史缓存，而 DSA 只需读取全部 index keys 和选中位置的 MLA cache。假设不同 heads 能充分复用读取的数据，则每步理想缓存读取量为
+
+$$
+\begin{aligned}
+\mathrm{Read}_{\mathrm{MLA}} &= Lb(r+d_p),\\
+\mathrm{Read}_{\mathrm{DSA}} &= \underbrace{Lb_I}_{\text{Indexer}}
++\underbrace{Kb(r+d_p)}_{\text{Sparse MLA}}.
+\end{aligned}
+$$
+
+当 $L=32768$ 时，DSA 每步读取 4.125 MiB 的 index keys 和 2.25 MiB 的 MLA cache，合计 6.375 MiB，相比原来的 36 MiB，**显存读取量降低至约 1/5.6**。
+
+| 单层、单步 decode（32K context） | MLA | DSA + MLA |
+| --- | ---: | ---: |
+| 计算量（GFLOPs） | 9.127 | 1.107 |
+| 缓存容量（MiB） | 36 | 40.125 |
+| 理想缓存读取量（MiB） | 36 | 6.375 |
+
+**DSA 的核心收益是以少量额外的显存容量，换取长上下文下显著减少的计算量和显存读取量。** 当 $K$ 固定时，序列越长，稀疏主 attention 的相对开销越低，但 indexer 的全量扫描仍会限制整体加速比。上述估算只考虑 attention 打分、加权求和及缓存读取，实际性能还受到额外投影、Top-K 筛选、非连续访存和稀疏 kernel 执行效率的影响。
 
 # 7. Linear Attention / DeltaNet / Gated DeltaNet
 
