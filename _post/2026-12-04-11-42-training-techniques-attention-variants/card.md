@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 23:40:48 +0800"
+updated: "2026-12-28 23:43:38 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -700,7 +700,7 @@ $$
 
 以下只看一个 head。位置 $t$ 的 query $q_t$ 和 key $k_t$ 都是 $d_k$ 维列向量，value $v_t$ 和输出 $o_t$ 都是 $d_v$ 维列向量。状态矩阵 $S_t\in\mathbb R^{d_k\times d_v}$ 表示处理完位置 $t$ 后的状态，初始状态 $S_{-1}$ 为全零矩阵。
 
-### 7.1. Linear Attention · 2020.06
+## 7.1. Linear Attention · 2020.06
 
 **从 Attention 到 RNN。** 在因果 Softmax Attention 中，当前位置 $t$ 的输出是所有可见位置的 value 的加权和。
 
@@ -747,7 +747,7 @@ $$
 
 **直接累加的局限性。** 假设从空状态开始，同一个单位长度的 key 先后写入 $v_1$ 和 $v_2$。再用这个 key 查询，无归一化版本得到 $v_1+v_2$，归一化版本得到两者的平均值。**如果 $v_2$ 是对 $v_1$ 的更正，两种结果都会保留旧值的影响**。
 
-### 7.2. DeltaNet · 2021.02
+## 7.2. DeltaNet · 2021.02
 
 **基于预测误差的状态更新。** DeltaNet 先用当前 key 读取历史状态，得到已有预测 $\hat v_t$，再计算它与目标 $v_t$ 的差额。若预测已经准确，本次就无需重复写入。这个更新规则称为 **Delta Rule**。
 $$
@@ -793,7 +793,7 @@ $$
 
 这恰好是 Delta Rule。这里的梯度下降用于解释前向过程中序列状态 $S$ 的更新。模型参数仍由训练时的反向传播和 optimizer 更新。
 
-### 7.3. Gated DeltaNet · 2024.12
+## 7.3. Gated DeltaNet · 2024.12
 
 **历史状态的衰减机制。** Delta Rule 沿当前 key 的方向修正预测，与它正交的方向保持不变。当话题切换时，过时信息可能分散在许多方向上。Gated DeltaNet 为每个 token 的每个 head 再生成一个标量 $\alpha_t\in[0,1]$，先衰减整张状态矩阵，再执行 Delta Rule。
 
@@ -833,9 +833,9 @@ $$
 
 对于未参与外积更新的第二行，Linear Attention 和 DeltaNet 都保留了原来的 $(2,4)$，Gated DeltaNet 却将它也衰减为 $(1,2)$。若希望第一行减半、第二行完整保留，就需要第 8 节 KDA 的逐行衰减机制。
 
-### 7.4. 伪代码与性能分析
+## 7.4. 伪代码与性能分析
 
-#### 7.4.1. 伪代码实现
+### 7.4.1. 伪代码实现
 
 以下函数每次处理一个 token 的一个 head。`state` 的形状为 `[dk, dv]`，Q/K/V 均为一维数组。`np.outer(key, value)` 计算外积，`query @ updated` 对更新后的状态矩阵逐行加权求和。
 
@@ -857,7 +857,7 @@ def gated_delta_step(query, key, value, alpha, beta, state):
 
 每个函数都返回当前输出和新状态。输出交给后续网络层，新状态传给同一层、同一 head 的下一个 token。
 
-#### 7.4.2. FLOPs
+### 7.4.2. FLOPs
 
 按单个 head、单步 decode 统计，一次乘加计 2 FLOPs。一次矩阵与向量相乘需要约 $2d_kd_v$ FLOPs。外积累加对每个状态元素做一次乘加，开销相同。整张矩阵的衰减则只需对每个元素做一次乘法。
 
@@ -874,7 +874,7 @@ def gated_delta_step(query, key, value, alpha, beta, state):
 - **Decode**　可见长度为 $L$ 时，MHA 每头需要约 $2L(d_k+d_v)$ FLOPs。递推方法每步都处理同样大小的矩阵，开销与 $L$ 无关。
 - **训练 / prefill**　处理长度为 $T$ 的序列，MHA 每头的前向计算量为 $\Theta(T^2(d_k+d_v))$。按上述递推公式，三种方法均为 $\Theta(Td_kd_v)$。固定 head 维度时，计算量随序列长度线性增长。
 
-#### 7.4.3. 显存
+### 7.4.3. 显存
 
 **KV Cache 与递推状态的存储方式。** 设 batch size 为 $B$，每层有 $H$ 个 heads。下表给出单层缓存的逻辑形状，省略具体 kernel 的物理布局。
 
@@ -944,7 +944,7 @@ $$
 
 沿用上述配置，每层每步读 8 MiB、写 8 MiB，合计 16 MiB。如果将衰减、预测、更新和输出拆成多个 kernel，中间矩阵可能反复读写显存，实际流量会更高。
 
-#### 7.4.4. 训练并行化（Chunkwise Parallelism）
+### 7.4.4. 训练并行化（Chunkwise Parallelism）
 
 递推公式中的 $S_t$ 依赖 $S_{t-1}$。若训练时逐个 token 串行执行，大量小矩阵运算很难充分利用 GPU。Linear Attention 的外积 $k_t v_t^\top$ 可以独立计算，再通过并行前缀和得到各位置的状态。DeltaNet 的写入量还依赖旧状态给出的预测，无法直接对原始 K/V 的外积做前缀和。
 
