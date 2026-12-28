@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 11:15:39 +0800"
+updated: "2026-12-28 14:22:02 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -615,7 +615,7 @@ def dsa_step(ids, q_content, q_pos, C, pos_keys, U_key, U_value):
 
 将 `index_project` 返回的三个量依次传给 `select_positions`，再把选出的 `ids` 传给 `dsa_step`。图 6 中 `ranked[:3]` 返回 `[4, 1, 7]`，图中按原位置显示为 `[1, 4, 7]`。只要两份缓存使用相同的排列，最终加权和就相同。实际 kernel 可直接做 Top-K，省去示例中的全排序。
 
-整段 prefill 时，每行 query 的可见前缀都不同，必须先排除未来位置，再做 Top-$K$。只在最后给主 attention 加 causal mask 可能让未来 token 抢走本该留给历史 token 的名额。
+整段 prefill 时，每行 query 的可见前缀都不同，必须先排除未来位置，再做 top-K。先做 top-K 再给 attention 加 casual mask 可能 mask 掉 top-K 选到的 token，其会抢走本该留给可见 token 的 top-K 名额。
 
 ## 6.2. Top-K 不可导，indexer 如何训练？
 
