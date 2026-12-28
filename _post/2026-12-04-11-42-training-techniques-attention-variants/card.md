@@ -1,7 +1,7 @@
 ---
 title: "Training Techniques: Attention Variants"
 tags: ["Training", "CatchUp", "Attention"]
-updated: "2026-12-28 23:43:38 +0800"
+updated: "2026-12-28 23:46:34 +0800"
 ---
 
 # 1. MHA (Multi-Head Attention) · 2017.06
@@ -750,6 +750,7 @@ $$
 ## 7.2. DeltaNet · 2021.02
 
 **基于预测误差的状态更新。** DeltaNet 先用当前 key 读取历史状态，得到已有预测 $\hat v_t$，再计算它与目标 $v_t$ 的差额。若预测已经准确，本次就无需重复写入。这个更新规则称为 **Delta Rule**。
+
 $$
 \begin{aligned}
 \hat v_t &= S_{t-1}^\top k_t,\\
